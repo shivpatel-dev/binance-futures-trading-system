@@ -90,6 +90,10 @@ The old registered handler bypassed the separate dedupe/validation handlers. The
 
 ## Tests
 
+GitHub Actions runs the full pytest suite on Ubuntu with Python 3.12 for pull requests targeting `main`. The [Offline Python Regression Tests workflow](.github/workflows/python-tests.yml) installs dependencies from `requirements.txt` and fails if pytest returns a nonzero exit code. Before merging, confirm that the workflow succeeded for the pull request's latest head commit.
+
+For local verification, install `requirements.txt` in your virtual environment and run the suite from the repository root. The tests use synthetic fixtures and mocked integrations, with no `.env` or connected application startup required.
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
