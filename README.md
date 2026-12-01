@@ -25,6 +25,10 @@ Telegram new/edited message
 
 Imports start no clients, threads, logging files or network connections. Telegram uses asyncio; blocking exchange work runs in worker threads. A runtime-owned monitor checks protection every five seconds (up to ten minutes after fill) and continues flat-position cleanup for tracked symbols. Websocket events wake that same monitor; they do not independently create orders. Shutdown stops workers, the monitor, websocket and clients; it does not liquidate positions or cancel protection.
 
+Trading workers and the protection monitor share one synchronous Binance SDK client through the exchange adapter. The adapter serializes each SDK request attempt through response parsing and serializes closing the HTTP session with those attempts. This keeps the existing client and connection pool under one owner. Separate clients could run requests in parallel but would require managing additional sessions and their shutdown. A slow SDK request can delay other synchronous requests, including monitor reads. The request lock is released before retry backoff and does not cover lifecycle waits, websocket work, or multi-request operations as a group.
+
+The adapter checks the response symbol on symbol-scoped reads and mutations that echo it. Single-order queries and cancellations also check the requested order ID. New regular and conditional orders return an exchange-assigned `orderId` and `algoId`, respectively. Bulk cancellations return a success code without a symbol or order ID. A missing or mismatched mutation acknowledgement leaves the outcome unknown and does not trigger an immediate retry or the stop-order fallback.
+
 ## Safety modes
 
 The defaults are `DRY_RUN=true` and `BINANCE_TESTNET=true`.
