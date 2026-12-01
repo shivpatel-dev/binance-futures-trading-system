@@ -28,6 +28,18 @@ def retry_call(operation, *, retryable, attempts=3, backoff=0.6, sleep=None):
             sleep(backoff * 2 ** attempt)
 
 
+def _require_symbol(response, symbol, operation):
+    if not isinstance(response, dict) or response.get("symbol") != symbol:
+        raise ExchangeError(f"{operation}: missing or mismatched response symbol")
+
+
+def _require_symbol_rows(response, symbol, operation):
+    if not isinstance(response, list):
+        raise ExchangeError(f"{operation}: invalid response list")
+    for row in response:
+        _require_symbol(row, symbol, operation)
+
+
 def round_to_step(value: Decimal, step: Decimal, *, up=False) -> Decimal:
     if step <= 0:
         raise ValueError("Exchange step must be positive")
@@ -62,7 +74,8 @@ class BinanceExchange:
         self.config = config
         self._metadata = None
         self._dual = None
-        self._lock = threading.RLock()
+        self._cache_lock = threading.RLock()
+        self._request_lock = threading.Lock()
         self._websocket = None
 
     def _call(self, method, *, mutation=False, **kwargs):
@@ -77,10 +90,14 @@ class BinanceExchange:
                 return error.code in {-1001, -1007, -1021} or error.status_code in {429, 500, 502, 503, 504}
             return isinstance(error, (ConnectionError, Timeout))
 
+        def request():
+            # The synchronous SDK stores and reads its response on the shared client.
+            with self._request_lock:
+                return getattr(self.client, method)(**kwargs)
+
         try:
             # Never blindly replay writes after ambiguous network/timeout results.
-            return retry_call(lambda: getattr(self.client, method)(**kwargs),
-                              retryable=retryable, attempts=1 if mutation else 3)
+            return retry_call(request, retryable=retryable, attempts=1 if mutation else 3)
         except BinanceAPIException as error:
             if mutation and error.code in {-1106, -4136}:
                 raise OrderRejected(error.code) from None
@@ -89,7 +106,7 @@ class BinanceExchange:
             raise ExchangeError(f"{method} failed ({type(error).__name__})") from None
 
     def metadata(self):
-        with self._lock:
+        with self._cache_lock:
             if self._metadata is None:
                 data = self._call("futures_exchange_info")
                 if not isinstance(data, dict) or not isinstance(data.get("symbols"), list):
@@ -115,13 +132,15 @@ class BinanceExchange:
             raise ExchangeError("Missing or invalid symbol filters") from None
 
     def mark_price(self, symbol):
-        price = Decimal(self._call("futures_mark_price", symbol=symbol)["markPrice"])
+        data = self._call("futures_mark_price", symbol=symbol)
+        _require_symbol(data, symbol, "Mark price")
+        price = Decimal(data["markPrice"])
         if not price.is_finite() or price <= 0:
             raise ExchangeError("Invalid mark price")
         return price
 
     def dual_side(self):
-        with self._lock:
+        with self._cache_lock:
             if self._dual is None:
                 value = self._call("futures_get_position_mode").get("dualSidePosition")
                 if not isinstance(value, bool):
@@ -133,9 +152,7 @@ class BinanceExchange:
         # V2 returns explicit zero rows; V3 omits inactive positions. Missing rows
         # remain unknown rather than being guessed flat.
         rows = self._call("futures_position_information", symbol=symbol, version=2)
-        if not isinstance(rows, list):
-            raise ExchangeError("Unknown position response")
-        rows = [row for row in rows if row.get("symbol") == symbol]
+        _require_symbol_rows(rows, symbol, "Position")
         sides = {row.get("positionSide"): Decimal(row["positionAmt"]) for row in rows}
         if any(not amount.is_finite() for amount in sides.values()):
             raise ExchangeError("Invalid position amount")
@@ -150,32 +167,51 @@ class BinanceExchange:
 
     def open_orders(self, symbol):
         orders = self._call("futures_get_open_orders", symbol=symbol)
+        _require_symbol_rows(orders, symbol, "Open orders")
         conditional = self._call("futures_get_open_algo_orders", symbol=symbol)
-        if not isinstance(orders, list) or not isinstance(conditional, list):
-            raise ExchangeError("Unknown open-order response")
+        _require_symbol_rows(conditional, symbol, "Open algo orders")
         return orders + [dict(row, type=row.get("orderType", row.get("type")),
                               stopPrice=row.get("triggerPrice", row.get("stopPrice", "0")))
                          for row in conditional]
 
     def leverage(self, symbol, leverage):
-        return self._call("futures_change_leverage", mutation=True, symbol=symbol, leverage=leverage)
+        method = "futures_change_leverage"
+        data = self._call(method, mutation=True, symbol=symbol, leverage=leverage)
+        _require_symbol(data, symbol, method)
+        actual = data.get("leverage")
+        if type(actual) is not int or str(actual) != str(leverage):
+            raise ExchangeError(f"{method}: missing or mismatched acknowledged leverage")
+        return data
+
+    def _order_call(self, method, *, symbol, id_field="orderId", **kwargs):
+        data = self._call(method, symbol=symbol, **kwargs)
+        _require_symbol(data, symbol, method)
+        actual = data.get(id_field)
+        if type(actual) is not int or actual <= 0:
+            raise ExchangeError(f"{method}: invalid response {id_field}")
+        if "orderId" in kwargs and str(actual) != str(kwargs["orderId"]):
+            raise ExchangeError(f"{method}: mismatched response orderId")
+        return data
 
     def entry(self, signal, quantity):
         args = dict(symbol=signal.symbol, side="BUY" if signal.side == Side.LONG else "SELL",
                     type="MARKET", quantity=self.filters(signal.symbol).quantity(quantity))
         if self.dual_side():
             args["positionSide"] = signal.side.value
-        return self._call("futures_create_order", mutation=True, **args)
+        return self._order_call("futures_create_order", mutation=True, **args)
 
     def order(self, symbol, order_id):
-        return self._call("futures_get_order", symbol=symbol, orderId=order_id)
+        return self._order_call("futures_get_order", symbol=symbol, orderId=order_id)
 
     def cancel_order(self, symbol, order_id):
-        return self._call("futures_cancel_order", mutation=True, symbol=symbol, orderId=order_id)
+        return self._order_call("futures_cancel_order", mutation=True, symbol=symbol, orderId=order_id)
 
     def cancel_all(self, symbol):
-        self._call("futures_cancel_all_open_orders", mutation=True, symbol=symbol)
-        self._call("futures_cancel_all_algo_open_orders", mutation=True, symbol=symbol)
+        for method in ("futures_cancel_all_open_orders", "futures_cancel_all_algo_open_orders"):
+            data = self._call(method, mutation=True, symbol=symbol)
+            # The successful bulk-cancel response contains a code but no symbol or order ID.
+            if not isinstance(data, dict) or type(data.get("code")) is not int or data["code"] != 200:
+                raise ExchangeError(f"{method}: invalid cancellation acknowledgement")
 
     def protect(self, signal, quantity, tp, sl, *, place_tp=True, place_sl=True):
         filters = self.filters(signal.symbol)
@@ -185,22 +221,23 @@ class BinanceExchange:
         else:
             args["reduceOnly"] = True
         if place_tp:
-            self._call("futures_create_order", mutation=True, **args, type="LIMIT", timeInForce="GTC",
-                       price=filters.price(tp), quantity=filters.quantity(quantity))
+            self._order_call("futures_create_order", mutation=True, **args, type="LIMIT", timeInForce="GTC",
+                             price=filters.price(tp), quantity=filters.quantity(quantity))
         if place_sl:
             # closePosition works in both modes; reduceOnly is forbidden in hedge mode.
             args.pop("reduceOnly", None)
             try:
-                self._call("futures_create_order", mutation=True, **args, type="STOP_MARKET",
-                           stopPrice=filters.price(sl), closePosition=True, workingType=self.config.working_type)
+                self._order_call("futures_create_order", mutation=True, id_field="algoId", **args,
+                                 type="STOP_MARKET", stopPrice=filters.price(sl), closePosition=True,
+                                 workingType=self.config.working_type)
             except OrderRejected:
                 # Preserve quantity fallback only for explicit incompatible-parameter
                 # rejection, never for ambiguous transport failures or trigger errors.
                 if not self.dual_side():
                     args["reduceOnly"] = True
-                self._call("futures_create_order", mutation=True, **args, type="STOP_MARKET",
-                           stopPrice=filters.price(sl), quantity=filters.quantity(quantity),
-                           workingType=self.config.working_type)
+                self._order_call("futures_create_order", mutation=True, id_field="algoId", **args,
+                                 type="STOP_MARKET", stopPrice=filters.price(sl), quantity=filters.quantity(quantity),
+                                 workingType=self.config.working_type)
 
     def start_stream(self, callback):
         if self.config.dry_run or not self.config.websocket_enabled:
@@ -218,4 +255,5 @@ class BinanceExchange:
                 self._websocket.stop()
                 self._websocket.join(timeout=10)
         finally:
-            self.client.close_connection()
+            with self._request_lock:
+                self.client.close_connection()
