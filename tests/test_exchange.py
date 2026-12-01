@@ -12,7 +12,9 @@ from binance.exceptions import BinanceAPIException
 from binance.client import Client
 from binance_bot.config import Config
 from binance_bot.exchange import BinanceExchange, ExchangeError
+from binance_bot.models import ActiveOrder
 from binance_bot.signal_parser import parse_signal
+from binance_bot.trading import TradingService
 
 
 def adapter(dry_run=False, dual=False):
@@ -55,6 +57,260 @@ def test_hedge_snapshot_requires_both_sides_and_normalizes_short():
     assert exchange.position("BTCUSDT").short == 3
 
 
+def tracked_order(exchange, *, filled="0"):
+    alerts = []
+    service = TradingService(exchange.config, exchange, alerts.append, clock=lambda: 0)
+    signal = parse_signal("long BTCUSDT entry CMP")
+    context = ActiveOrder(signal, 1, filled=D(filled), average=D("100"), protection_until=600)
+    service._active[1] = context
+    service._touched.add(signal.symbol)
+    return service, context, alerts
+
+
+def order_snapshot(status, executed_qty, **fields):
+    snapshot = dict(symbol="BTCUSDT", orderId=1, origQty="5", avgPrice="0", cumQuote="0",
+                    status=status, executedQty=executed_qty)
+    snapshot.update(fields)
+    return snapshot
+
+
+@pytest.mark.parametrize("dual", [False, True], ids=["one-way", "hedge"])
+def test_duplicate_position_rows_cannot_trigger_flat_cleanup(dual):
+    exchange, client = adapter(dual=dual)
+    service, context, alerts = tracked_order(exchange, filled="2")
+    side = "LONG" if dual else "BOTH"
+    rows = [dict(symbol="BTCUSDT", positionSide=side, positionAmt=amount) for amount in ("2", "0")]
+    if dual:
+        rows.append(dict(symbol="BTCUSDT", positionSide="SHORT", positionAmt="0"))
+    client.futures_position_information.return_value = rows
+
+    service.monitor_once()
+
+    assert service._active == {1: context}
+    assert any("Cleanup deferred" in message for message in alerts)
+    client.futures_create_order.assert_not_called()
+    client.futures_cancel_all_open_orders.assert_not_called()
+    client.futures_cancel_all_algo_open_orders.assert_not_called()
+
+
+def test_malformed_position_decimal_does_not_interrupt_monitor():
+    exchange, client = adapter()
+    service, context, alerts = tracked_order(exchange, filled="2")
+    client.futures_position_information.return_value[0]["positionAmt"] = "synthetic-private-value"
+
+    service.monitor_once()
+
+    assert service._active == {1: context}
+    assert any("Monitor state unknown" in message for message in alerts)
+    assert any("Cleanup deferred" in message for message in alerts)
+    assert all("synthetic-private-value" not in message for message in alerts)
+    client.futures_create_order.assert_not_called()
+    client.futures_cancel_all_open_orders.assert_not_called()
+
+
+def test_zero_fill_filled_order_keeps_pending_context():
+    exchange, client = adapter()
+    service, context, alerts = tracked_order(exchange)
+    client.futures_get_order.return_value = order_snapshot("FILLED", "0")
+
+    service.monitor_once()
+
+    assert service._active == {1: context}
+    assert any("Monitor state unknown" in message for message in alerts)
+    client.futures_cancel_order.assert_not_called()
+    client.futures_cancel_all_open_orders.assert_not_called()
+    client.futures_create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("dual,rows", [
+    (False, [("BOTH", "0"), ("LONG", "1")]),
+    (False, [("LONG", "0"), ("SHORT", "0")]),
+    (True, [("LONG", "0"), ("SHORT", "0"), ("BOTH", "1")]),
+    (True, [("LONG", "-1"), ("SHORT", "0")]),
+    (True, [("LONG", "0"), ("SHORT", "1")]),
+    (False, [([], "0")]),
+    (False, [("BOTH", None)]),
+    (False, [("BOTH", "NaN")]),
+    (False, [("BOTH", "-Infinity")]),
+    (False, [("BOTH", True)]),
+])
+def test_invalid_position_rows(dual, rows):
+    exchange, client = adapter(dual=dual)
+    client.futures_position_information.return_value = [
+        dict(symbol="BTCUSDT", positionSide=side, positionAmt=amount) for side, amount in rows
+    ]
+    with pytest.raises(ExchangeError, match="Position"):
+        exchange.position("BTCUSDT")
+
+
+@pytest.mark.parametrize("field", ["positionSide", "positionAmt"])
+def test_missing_position_field_is_unknown(field):
+    exchange, client = adapter()
+    del client.futures_position_information.return_value[0][field]
+    with pytest.raises(ExchangeError, match=field):
+        exchange.position("BTCUSDT")
+
+
+@pytest.mark.parametrize("short", ["0", "-3.500"])
+def test_valid_hedge_snapshot(short):
+    exchange, client = adapter(dual=True)
+    client.futures_position_information.return_value = [
+        dict(symbol="BTCUSDT", positionSide="SHORT", positionAmt=short),
+        dict(symbol="BTCUSDT", positionSide="LONG", positionAmt="0"),
+    ]
+    snapshot = exchange.position("BTCUSDT")
+    assert snapshot.long == 0 and snapshot.short == D(short).copy_abs()
+    assert snapshot.flat == (D(short) == 0)
+
+
+@pytest.mark.parametrize("response", [None, [], {}, {"dualSidePosition": "false"}])
+def test_malformed_mode_is_unknown_and_not_cached(response):
+    exchange, client = adapter()
+    client.futures_get_position_mode.side_effect = [response, {"dualSidePosition": False}]
+    with pytest.raises(ExchangeError, match="position mode"):
+        exchange.position("BTCUSDT")
+    assert exchange.position("BTCUSDT").flat
+
+
+@pytest.mark.parametrize("response", [
+    order_snapshot("UNKNOWN", "0"),
+    order_snapshot([], "0"),
+    order_snapshot("NEW", "1"),
+    order_snapshot("REJECTED", "1"),
+    order_snapshot("PARTIALLY_FILLED", "0"),
+    order_snapshot("PARTIALLY_FILLED", "5"),
+    order_snapshot("FILLED", "3"),
+    order_snapshot("FILLED", "6"),
+    order_snapshot("CANCELED", "5"),
+    order_snapshot("EXPIRED", "-1"),
+    order_snapshot("NEW", "0", origQty="0"),
+    order_snapshot("CANCELED", "0", avgPrice="100"),
+    order_snapshot("CANCELED", "0", cumQuote="100"),
+    order_snapshot("FILLED", "5", avgPrice="-1"),
+    order_snapshot("FILLED", "5", cumQuote="-1"),
+    order_snapshot("FILLED", "5", avgPrice="NaN"),
+    order_snapshot("FILLED", "5", cumQuote="Infinity"),
+    order_snapshot("FILLED", "synthetic-private-value"),
+    order_snapshot("FILLED", []),
+])
+def test_invalid_order_snapshot_is_sanitized_and_not_retried(response):
+    exchange, client = adapter()
+    client.futures_get_order.return_value = response
+    with pytest.raises(ExchangeError, match="futures_get_order") as caught:
+        exchange.order("BTCUSDT", 1)
+    assert "synthetic-private-value" not in str(caught.value)
+    client.futures_get_order.assert_called_once_with(symbol="BTCUSDT", orderId=1)
+
+
+@pytest.mark.parametrize("field", ["status", "origQty", "executedQty"])
+def test_missing_order_field_is_unknown(field):
+    exchange, client = adapter()
+    response = order_snapshot("NEW", "0")
+    del response[field]
+    client.futures_get_order.return_value = response
+    with pytest.raises(ExchangeError, match=field):
+        exchange.order("BTCUSDT", 1)
+
+
+@pytest.mark.parametrize("status", ["CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"])
+def test_valid_zero_fill_terminal_order_retires_context(status):
+    exchange, client = adapter()
+    service, context, _ = tracked_order(exchange)
+    client.futures_get_order.return_value = order_snapshot(status, "0")
+    assert service.reconcile(context)
+    assert not service._active
+    client.futures_cancel_order.assert_not_called()
+    client.futures_create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("after_cancel", [
+    order_snapshot("FILLED", "0"),
+    order_snapshot("CANCELED", "0"),
+    order_snapshot("CANCELED", "1", avgPrice="100", cumQuote="100"),
+    order_snapshot("CANCELED", "NaN"),
+])
+def test_invalid_post_cancel_read_keeps_pending_context(after_cancel):
+    exchange, client = adapter()
+    service, context, alerts = tracked_order(exchange)
+    client.futures_get_order.side_effect = [order_snapshot("PARTIALLY_FILLED", "2", avgPrice="100"), after_cancel]
+    client.futures_cancel_order.return_value = order_snapshot("CANCELED", "2", avgPrice="100")
+
+    service.monitor_once()
+
+    assert service._active == {1: context}
+    assert context.filled == 0
+    assert any("Monitor state unknown" in message for message in alerts)
+    client.futures_cancel_order.assert_called_once_with(symbol="BTCUSDT", orderId=1)
+    assert client.futures_get_order.call_count == 2
+    client.futures_cancel_all_open_orders.assert_not_called()
+    client.futures_create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_valid_terminal_fill_reconciles_with_protection(partial):
+    exchange, client = adapter()
+    service, context, _ = tracked_order(exchange)
+    client.futures_position_information.return_value[0]["positionAmt"] = "5"
+    client.futures_get_open_orders.return_value = [
+        dict(symbol="BTCUSDT", orderId=2, side="SELL", positionSide="BOTH", type="LIMIT", price="101"),
+    ]
+    client.futures_get_open_algo_orders.return_value = [
+        dict(symbol="BTCUSDT", algoId=3, side="SELL", positionSide="BOTH", orderType="STOP_MARKET", triggerPrice="99"),
+    ]
+    if partial:
+        canceled = order_snapshot("CANCELED", "3", avgPrice="100")
+        client.futures_get_order.side_effect = [order_snapshot("PARTIALLY_FILLED", "2", avgPrice="100"), canceled]
+        client.futures_cancel_order.return_value = canceled
+    else:
+        client.futures_get_order.return_value = order_snapshot("FILLED", "5", cumQuote="500")
+
+    assert service.reconcile(context)
+    assert context.filled == (3 if partial else 5)
+    assert context.average == 100
+    assert client.futures_cancel_order.call_count == int(partial)
+    client.futures_create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("price", [None, "NaN", "sNaN", "-1", "0", "synthetic-private-value"])
+def test_malformed_limit_price_does_not_authorize_protection(price):
+    exchange, client = adapter()
+    service, context, alerts = tracked_order(exchange, filled="2")
+    client.futures_position_information.return_value[0]["positionAmt"] = "2"
+    client.futures_get_open_orders.return_value = [
+        dict(symbol="BTCUSDT", orderId=2, side="SELL", positionSide="BOTH", type="LIMIT", price=price),
+    ]
+
+    service.monitor_once()
+
+    assert service._active == {1: context}
+    assert any("Monitor state unknown" in message for message in alerts)
+    client.futures_create_order.assert_not_called()
+
+
+def test_related_reads_classify_malformed_data():
+    exchange, client = adapter()
+    client.futures_mark_price.return_value = dict(symbol="BTCUSDT", markPrice="Infinity")
+    with pytest.raises(ExchangeError, match="markPrice"):
+        exchange.mark_price("BTCUSDT")
+    client.futures_exchange_info.side_effect = [{"symbols": [[]]}, {"symbols": [
+        dict(symbol="BTCUSDT", filters=[dict(filterType="PRICE_FILTER", tickSize="NaN")]),
+    ]}]
+    with pytest.raises(ExchangeError, match="metadata symbol"):
+        exchange.metadata()
+    with pytest.raises(ExchangeError, match="tickSize"):
+        exchange.filters("BTCUSDT")
+
+
+def test_order_lookup_programming_error_surfaces_from_monitor():
+    exchange, client = adapter()
+    service, context, _ = tracked_order(exchange)
+    client.futures_get_order.side_effect = TypeError("synthetic programming failure")
+    with pytest.raises(TypeError, match="synthetic programming failure"):
+        service.monitor_once()
+    assert service._active == {1: context}
+    client.futures_get_order.assert_called_once_with(symbol="BTCUSDT", orderId=1)
+
+
 def test_order_query_failure_cannot_be_empty(monkeypatch):
     exchange, client = adapter()
     monkeypatch.setattr("binance_bot.exchange.time.sleep", lambda _: None)
@@ -67,7 +323,7 @@ def test_order_query_failure_cannot_be_empty(monkeypatch):
 def test_algo_order_normalization_and_cleanup():
     exchange, client = adapter()
     client.futures_get_open_algo_orders.return_value = [
-        dict(symbol="BTCUSDT", algoId=2, orderType="STOP_MARKET", triggerPrice="99", side="SELL")
+        dict(symbol="BTCUSDT", algoId=2, orderType="STOP_MARKET", triggerPrice="99", side="SELL", positionSide="BOTH")
     ]
     assert exchange.open_orders("BTCUSDT")[0]["type"] == "STOP_MARKET"
     exchange.cancel_all("BTCUSDT")
@@ -185,7 +441,7 @@ def test_order_lookup_and_cancel_require_matching_symbol_and_id(operation, metho
     assert type(caught.value) is ExchangeError
     endpoint.assert_called_once_with(symbol="BTCUSDT", orderId=1)
 
-    endpoint.return_value = dict(symbol="BTCUSDT", orderId=1, status="CANCELED", executedQty="0")
+    endpoint.return_value = order_snapshot("CANCELED", "0")
     assert getattr(exchange, operation)("BTCUSDT", 1) == endpoint.return_value
 
 
@@ -254,8 +510,7 @@ def test_sdk_response_attribution(through_adapter):
     def http_response(order_id):
         response = Response()
         response.status_code = 200
-        response._content = json.dumps(dict(symbol="BTCUSDT", orderId=order_id, status="NEW",
-                                            executedQty="0", avgPrice="0")).encode("utf-8")
+        response._content = json.dumps(order_snapshot("NEW", "0", orderId=order_id)).encode("utf-8")
         return response
 
     async def scenario():
@@ -312,7 +567,7 @@ def test_request_lock_is_released_during_backoff_after_sdk_exception(monkeypatch
     exchange, client = adapter()
     backoff_started = Event()
     release_backoff = Event()
-    client.futures_get_order.side_effect = [Timeout(), dict(symbol="BTCUSDT", orderId=1)]
+    client.futures_get_order.side_effect = [Timeout(), order_snapshot("NEW", "0")]
     client.futures_mark_price.return_value = dict(symbol="ETHUSDT", markPrice="200")
 
     def backoff(delay):

@@ -4,11 +4,10 @@ import logging
 import threading
 import time
 
-from .exchange import ExchangeError
+from .exchange import ExchangeError, TERMINAL_ORDER_STATUSES
 from .models import ActiveOrder, EntryMode, Side
 
 log = logging.getLogger(__name__)
-TERMINAL = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
 
 
 def protection_prices(average: Decimal, side: Side, percent: Decimal):
@@ -102,12 +101,15 @@ class TradingService:
             order = self.exchange.order(symbol, context.order_id)
             quantity = Decimal(str(order["executedQty"]))
             status = order["status"]
-            if quantity > 0 and status not in TERMINAL:
+            if quantity > 0 and status not in TERMINAL_ORDER_STATUSES:
                 self.exchange.cancel_order(symbol, context.order_id)
                 order = self.exchange.order(symbol, context.order_id)
-                quantity = Decimal(str(order["executedQty"]))
+                confirmed_quantity = Decimal(str(order["executedQty"]))
+                if confirmed_quantity < quantity:
+                    raise ExchangeError("Order: executed quantity decreased after cancellation")
+                quantity = confirmed_quantity
                 status = order["status"]
-            if status not in TERMINAL:
+            if status not in TERMINAL_ORDER_STATUSES:
                 return False
             if quantity <= 0:
                 with self._lock:

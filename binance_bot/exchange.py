@@ -1,10 +1,17 @@
 """Binance transport and exchange precision. No clients are created on import."""
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN, ROUND_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
+import re
 import threading
 import time
 
 from .models import Position, Side
+
+
+TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
+_ORDER_STATUSES = TERMINAL_ORDER_STATUSES | {"NEW", "PARTIALLY_FILLED"}
+_POSITION_SIDES = ("BOTH", "LONG", "SHORT")
+_DECIMAL_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
 
 
 class ExchangeError(RuntimeError):
@@ -38,6 +45,46 @@ def _require_symbol_rows(response, symbol, operation):
         raise ExchangeError(f"{operation}: invalid response list")
     for row in response:
         _require_symbol(row, symbol, operation)
+
+
+def _remote_decimal(data, field, operation, *, default=None):
+    value = data.get(field, default)
+    if type(value) is not int and (not isinstance(value, str) or not _DECIMAL_TEXT.fullmatch(value)):
+        raise ExchangeError(f"{operation}: invalid {field}")
+    try:
+        amount = Decimal(value)
+    except InvalidOperation:
+        raise ExchangeError(f"{operation}: invalid {field}") from None
+    if not amount.is_finite():
+        raise ExchangeError(f"{operation}: invalid {field}")
+    return amount
+
+
+def _validate_order_snapshot(data, operation):
+    status = data.get("status")
+    if not isinstance(status, str) or status not in _ORDER_STATUSES:
+        raise ExchangeError(f"{operation}: invalid status")
+    original = _remote_decimal(data, "origQty", operation)
+    executed = _remote_decimal(data, "executedQty", operation)
+    average = _remote_decimal(data, "avgPrice", operation, default="0")
+    quote = _remote_decimal(data, "cumQuote", operation, default="0")
+    if (original <= 0 or executed < 0 or executed > original
+            or (status == "FILLED") != (executed == original)
+            or (status == "PARTIALLY_FILLED" and executed == 0)
+            or (status in {"NEW", "REJECTED"} and executed != 0)):
+        raise ExchangeError(f"{operation}: inconsistent order quantities")
+    if average < 0 or quote < 0 or (executed == 0 and (average != 0 or quote != 0)):
+        raise ExchangeError(f"{operation}: inconsistent fill price or quote")
+
+
+def _validate_open_order(data, operation):
+    order_type = data.get("type")
+    if (not isinstance(order_type, str) or not order_type.strip()
+            or data.get("side") not in ("BUY", "SELL")
+            or data.get("positionSide") not in _POSITION_SIDES):
+        raise ExchangeError(f"{operation}: invalid order fields")
+    if order_type == "LIMIT" and _remote_decimal(data, "price", operation) <= 0:
+        raise ExchangeError(f"{operation}: invalid price")
 
 
 def round_to_step(value: Decimal, step: Decimal, *, up=False) -> Decimal:
@@ -111,6 +158,9 @@ class BinanceExchange:
                 data = self._call("futures_exchange_info")
                 if not isinstance(data, dict) or not isinstance(data.get("symbols"), list):
                     raise ExchangeError("Invalid exchange metadata")
+                if any(not isinstance(row, dict) or not isinstance(row.get("symbol"), str)
+                       or not row["symbol"] for row in data["symbols"]):
+                    raise ExchangeError("Invalid exchange metadata symbol row")
                 self._metadata = {row["symbol"]: row for row in data["symbols"]}
             return self._metadata
 
@@ -118,34 +168,38 @@ class BinanceExchange:
         return set(self.metadata())
 
     def filters(self, symbol):
-        try:
-            filters = {f["filterType"]: f for f in self.metadata()[symbol]["filters"]}
-            minimum = filters.get("MIN_NOTIONAL", filters.get("NOTIONAL", {}))
-            result = Filters(Decimal(filters["PRICE_FILTER"]["tickSize"]),
-                             Decimal(filters["LOT_SIZE"]["stepSize"]),
-                             Decimal(filters["LOT_SIZE"]["minQty"]),
-                             Decimal(str(minimum.get("notional", minimum.get("minNotional", "0")))))
-            if result.tick <= 0 or result.step <= 0:
-                raise ValueError()
-            return result
-        except (KeyError, ValueError):
-            raise ExchangeError("Missing or invalid symbol filters") from None
+        rows = self.metadata().get(symbol, {}).get("filters")
+        if not isinstance(rows, list) or any(not isinstance(row, dict)
+                                             or not isinstance(row.get("filterType"), str) for row in rows):
+            raise ExchangeError("Missing or invalid symbol filters")
+        filters = {row["filterType"]: row for row in rows}
+        lot = filters.get("LOT_SIZE", {})
+        minimum = filters.get("MIN_NOTIONAL", filters.get("NOTIONAL", {}))
+        notional_field = "notional" if "notional" in minimum else "minNotional"
+        operation = "Symbol filters"
+        result = Filters(_remote_decimal(filters.get("PRICE_FILTER", {}), "tickSize", operation),
+                         _remote_decimal(lot, "stepSize", operation),
+                         _remote_decimal(lot, "minQty", operation),
+                         _remote_decimal(minimum, notional_field, operation, default="0"))
+        if result.tick <= 0 or result.step <= 0 or result.min_qty < 0 or result.min_notional < 0:
+            raise ExchangeError("Invalid symbol filter bounds")
+        return result
 
     def mark_price(self, symbol):
         data = self._call("futures_mark_price", symbol=symbol)
         _require_symbol(data, symbol, "Mark price")
-        price = Decimal(data["markPrice"])
-        if not price.is_finite() or price <= 0:
+        price = _remote_decimal(data, "markPrice", "Mark price")
+        if price <= 0:
             raise ExchangeError("Invalid mark price")
         return price
 
     def dual_side(self):
         with self._cache_lock:
             if self._dual is None:
-                value = self._call("futures_get_position_mode").get("dualSidePosition")
-                if not isinstance(value, bool):
+                data = self._call("futures_get_position_mode")
+                if not isinstance(data, dict) or not isinstance(data.get("dualSidePosition"), bool):
                     raise ExchangeError("Unknown position mode")
-                self._dual = value
+                self._dual = data["dualSidePosition"]
             return self._dual
 
     def position(self, symbol):
@@ -153,26 +207,37 @@ class BinanceExchange:
         # remain unknown rather than being guessed flat.
         rows = self._call("futures_position_information", symbol=symbol, version=2)
         _require_symbol_rows(rows, symbol, "Position")
-        sides = {row.get("positionSide"): Decimal(row["positionAmt"]) for row in rows}
-        if any(not amount.is_finite() for amount in sides.values()):
-            raise ExchangeError("Invalid position amount")
+        sides = {}
+        for row in rows:
+            side = row.get("positionSide")
+            if side not in _POSITION_SIDES:
+                raise ExchangeError("Position: invalid positionSide")
+            if side in sides:
+                raise ExchangeError("Position: duplicate positionSide")
+            sides[side] = _remote_decimal(row, "positionAmt", "Position")
         if self.dual_side():
-            if not {"LONG", "SHORT"} <= sides.keys():
-                raise ExchangeError("Incomplete hedge position snapshot")
-            return Position(abs(sides["LONG"]), abs(sides["SHORT"]))
-        if "BOTH" not in sides:
-            raise ExchangeError("Missing one-way position snapshot")
+            if sides.keys() != {"LONG", "SHORT"}:
+                raise ExchangeError("Position: invalid hedge position sides")
+            if sides["LONG"] < 0 or sides["SHORT"] > 0:
+                raise ExchangeError("Position: inconsistent hedge position amounts")
+            return Position(sides["LONG"], sides["SHORT"].copy_abs())
+        if sides.keys() != {"BOTH"}:
+            raise ExchangeError("Position: invalid one-way position sides")
         amount = sides["BOTH"]
-        return Position(max(amount, Decimal(0)), max(-amount, Decimal(0)))
+        return Position(max(amount, Decimal(0)), max(amount.copy_negate(), Decimal(0)))
 
     def open_orders(self, symbol):
         orders = self._call("futures_get_open_orders", symbol=symbol)
         _require_symbol_rows(orders, symbol, "Open orders")
         conditional = self._call("futures_get_open_algo_orders", symbol=symbol)
         _require_symbol_rows(conditional, symbol, "Open algo orders")
-        return orders + [dict(row, type=row.get("orderType", row.get("type")),
-                              stopPrice=row.get("triggerPrice", row.get("stopPrice", "0")))
-                         for row in conditional]
+        normalized = [dict(row, type=row.get("orderType", row.get("type")),
+                           stopPrice=row.get("triggerPrice", row.get("stopPrice", "0")))
+                      for row in conditional]
+        for rows, operation in ((orders, "Open orders"), (normalized, "Open algo orders")):
+            for row in rows:
+                _validate_open_order(row, operation)
+        return orders + normalized
 
     def leverage(self, symbol, leverage):
         method = "futures_change_leverage"
@@ -201,7 +266,10 @@ class BinanceExchange:
         return self._order_call("futures_create_order", mutation=True, **args)
 
     def order(self, symbol, order_id):
-        return self._order_call("futures_get_order", symbol=symbol, orderId=order_id)
+        method = "futures_get_order"
+        data = self._order_call(method, symbol=symbol, orderId=order_id)
+        _validate_order_snapshot(data, method)
+        return data
 
     def cancel_order(self, symbol, order_id):
         return self._order_call("futures_cancel_order", mutation=True, symbol=symbol, orderId=order_id)
