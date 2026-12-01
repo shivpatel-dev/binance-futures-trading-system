@@ -37,7 +37,11 @@ The defaults are `DRY_RUN=true` and `BINANCE_TESTNET=true`.
 - **Testnet:** selects Binance Futures testnet endpoints. With dry run disabled, orders are submitted to testnet.
 - **Live:** requires user-provided live credentials and explicitly disabling both safer defaults. Live trading is never a development verification method.
 
-Position-query failures remain errors, never a flat position. Both position and open-order inspection must succeed before protection changes. Cleanup requires explicit zero positions on both sides. Missing/incomplete snapshots remain unknown. Ordinary and conditional/algo orders are inspected and cleaned together. The adapter uses explicit V2 position rows to distinguish missing state from zero positions.
+Position Risk V2 snapshots must contain exactly one `BOTH` row in one-way mode or one `LONG` and one `SHORT` row in hedge mode. Position amounts must be finite, with nonnegative `LONG` and nonpositive `SHORT` amounts in hedge mode. Cleanup requires explicit zero exposure. Duplicate, missing, malformed, or incompatible rows leave position state unknown and defer cleanup.
+
+Entry reconciliation checks the order status and original and executed quantities on every query, including the read after a partial-fill cancellation. A filled order must show its full quantity, a partial fill must show a positive quantity below the original, and unfilled terminal orders remain valid. A post-cancellation read that reports less executed quantity leaves the order context pending. Supplied average prices and cumulative quotes must be finite and nonnegative. A confirmed fill still requires a usable average or cumulative quote before protection can be placed.
+
+Position and open-order reads must both succeed before protection changes. The adapter validates the side, position side, order type field, and applicable limit price used by the existing protection checks for regular and conditional orders. Invalid remote data is reported as an exchange error without including the payload. Local programming errors remain visible.
 
 Read retries are limited to transient transport/server/rate/time errors (three attempts, 0.6s then 1.2s backoff). Authentication, signature and programming errors are not retried. Mutations are not blindly replayed after an ambiguous response. An entry submission whose response is lost requires operator inspection; do not resubmit the signal blindly. No persistent recovery database is introduced.
 
