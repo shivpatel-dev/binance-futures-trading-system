@@ -29,6 +29,8 @@ Trading workers and the protection monitor share one synchronous Binance SDK cli
 
 The adapter checks the response symbol on symbol-scoped reads and mutations that echo it. Single-order queries and cancellations also check the requested order ID. New regular and conditional orders return an exchange-assigned `orderId` and `algoId`, respectively. Bulk cancellations return a success code without a symbol or order ID. A missing or mismatched mutation acknowledgement leaves the outcome unknown and does not trigger an immediate retry or the stop-order fallback.
 
+The approved policy for future entry admission and position ownership is documented in [Entry admission and position ownership](docs/ENTRY_OWNERSHIP.md).
+
 ## Safety modes
 
 The defaults are `DRY_RUN=true` and `BINANCE_TESTNET=true`.
