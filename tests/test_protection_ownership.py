@@ -15,6 +15,7 @@ class ExchangeScenario:
         self.ordinary = {}
         self.algo = {}
         self.entries = {}
+        self.protection_history = {}
         self.writes = []
         self.after_entry = {}
         self.on_protection = None
@@ -23,11 +24,29 @@ class ExchangeScenario:
         )
         self.client.futures_get_open_orders.side_effect = lambda symbol: self.ordinary.setdefault(symbol, [])
         self.client.futures_get_open_algo_orders.side_effect = lambda symbol: self.algo.setdefault(symbol, [])
-        self.client.futures_get_order.side_effect = lambda symbol, **identity: self.entries[symbol]
+        self.client.futures_get_order.side_effect = self.query_order
+        self.client.futures_get_algo_order.side_effect = self.query_protection
         self.client.futures_create_order.side_effect = self.create
 
     def expose(self, long="0", short="0", *, symbol="BTCUSDT"):
         self.position[symbol] = position_rows(symbol, dual=self.dual, long=long, short=short)
+
+    def query_order(self, symbol, **identity):
+        if "orderId" in identity:
+            return self.entries[symbol]
+        return self.query_protection(identity["origClientOrderId"])
+
+    def query_protection(self, clientAlgoId):
+        if clientAlgoId not in self.protection_history:
+            raise api_error(-2013)
+        return self.protection_history[clientAlgoId].copy()
+
+    def retire(self, family, symbol="BTCUSDT", **updates):
+        row = getattr(self, family)[symbol].pop(0)
+        key, status = ("clientOrderId", "status") if family == "ordinary" else ("clientAlgoId", "algoStatus")
+        self.protection_history[row[key]] = dict(row, **{status: "CANCELED"})
+        self.protection_history[row[key]].update(updates)
+        return row
 
     def create(self, **args):
         symbol = args["symbol"]
@@ -42,7 +61,8 @@ class ExchangeScenario:
         # Equal numeric IDs are deliberate across families and symbols.
         family = "ordinary" if args["type"] == "LIMIT" else "algo"
         order_id = 80 + sum(write["symbol"] == symbol and write["type"] == args["type"] for write in self.writes)
-        response = protection_response(args, order_id, f"{family}-{order_id}")
+        response = protection_response(args, order_id)
+        self.protection_history[args.get("newClientOrderId") or args["clientAlgoId"]] = response.copy()
         orders = self.ordinary if family == "ordinary" else self.algo
         orders[symbol].append(response)
         return response
@@ -61,7 +81,8 @@ def test_initial_and_monitor_protection_use_remaining_exposure(dual, side):
 
     reduced = ("2", "0") if side == "long" else ("0", "-2")
     exchange.expose(*reduced)
-    exchange.ordinary["BTCUSDT"].clear()
+    exchange.retire("ordinary")
+    exchange.service.monitor_once()
     exchange.service.monitor_once()
     assert context.remaining_exposure == 2
     assert context.filled == context.observed_quantity == 5
@@ -72,8 +93,9 @@ def test_initial_and_monitor_protection_use_remaining_exposure(dual, side):
     assert not context.ownership_conflict
 
     exchange.expose()
-    exchange.algo["BTCUSDT"].clear()
-    exchange.ordinary["BTCUSDT"].clear()
+    exchange.retire("algo")
+    exchange.retire("ordinary")
+    assert not exchange.service.cleanup_if_flat("BTCUSDT")
     assert exchange.service.cleanup_if_flat("BTCUSDT")
     assert not exchange.service._active
     assert_no_cleanup(exchange.client)
@@ -165,6 +187,7 @@ def test_valid_position_reduction_survives_an_unavailable_order_snapshot():
 def test_matching_order_with_unattributed_client_identity_blocks_repair(foreign_family):
     exchange = ExchangeScenario()
     context = exchange.service.execute(signal())
+    original = context.protection_identities[(foreign_family, 81)]
     if foreign_family == "ordinary":
         exchange.ordinary["BTCUSDT"][0]["clientOrderId"] = "manual-tp"
         exchange.algo["BTCUSDT"].clear()
@@ -174,7 +197,7 @@ def test_matching_order_with_unattributed_client_identity_blocks_repair(foreign_
         exchange.ordinary["BTCUSDT"].clear()
     exchange.service.monitor_once()
     assert context.ownership_conflict == f"unattributed {foreign_family} order 81"
-    assert context.protection_identities[(foreign_family, 81)].client_id == f"{foreign_family}-81"
+    assert context.protection_identities[(foreign_family, 81)] == original
     assert len(exchange.writes) == 2
     assert_no_cleanup(exchange.client)
 
@@ -232,7 +255,8 @@ def test_expired_protection_monitor_detects_release_conflict_and_repairs_other_s
     exchange.now[0] = 601
     second = exchange.service.execute(signal(symbol="ETHUSDT"))
     exchange.expose("6")
-    exchange.algo["ETHUSDT"].clear()
+    exchange.retire("algo", "ETHUSDT")
+    exchange.service.monitor_once()
     exchange.service.monitor_once()
     assert first.order_id == second.order_id == 42
     assert first.ownership_conflict == "exposure exceeds verified entry fill"

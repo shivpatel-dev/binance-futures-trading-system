@@ -63,6 +63,61 @@ class OrderIdentity:
     client_id: str
 
 
+@dataclass(frozen=True)
+class ProtectionIntent:
+    entry: EntryIntent
+    family: str
+    client_id: str
+    price: str
+    quantity: str | None
+    working_type: str | None = None
+    price_protect: bool = False
+
+    @property
+    def side(self) -> str:
+        return "SELL" if self.entry.side == "BUY" else "BUY"
+
+    @property
+    def order_type(self) -> str:
+        return "LIMIT" if self.family == "ordinary" else "STOP_MARKET"
+
+    @property
+    def close_position(self) -> bool:
+        return self.quantity is None
+
+    @property
+    def reduce_only(self) -> bool:
+        return not self.close_position and self.entry.position_side == "BOTH"
+
+
+@dataclass(frozen=True)
+class ProtectionObservation:
+    identity: OrderIdentity
+    status: str
+    executed: Decimal = Decimal(0)
+    terminal: bool = False
+    triggered: bool = False
+
+
+class ProtectionSubmissionState(Enum):
+    UNRESOLVED = "unresolved"
+    PRESENT = "present"
+    REJECTED = "rejected"
+    TERMINAL = "terminal"
+
+
+@dataclass
+class ProtectionSubmission:
+    intent: ProtectionIntent
+    state: ProtectionSubmissionState = ProtectionSubmissionState.UNRESOLVED
+    observation: ProtectionObservation | None = None
+    executed: Decimal = Decimal(0)
+    trigger_observed: bool = False
+    needs_query: bool = False
+    attempts: int = 0
+    next_attempt_at: float = 0
+
+
 @dataclass
 class ActiveOrder:
     signal: TradeSignal
@@ -85,6 +140,9 @@ class ActiveOrder:
     next_reconcile_at: float = 0
     remaining_exposure: Decimal | None = None
     ownership_conflict: str | None = None
-    protection_identities: dict[tuple[str, int], OrderIdentity] = field(default_factory=dict)
-    unresolved_protection: set[OrderIdentity] = field(default_factory=set)
-    unknown_protection_family: str | None = None
+    protection_submissions: dict[str, ProtectionSubmission] = field(default_factory=dict)
+
+    @property
+    def protection_identities(self) -> dict[tuple[str, int], OrderIdentity]:
+        identities = (s.observation.identity for s in self.protection_submissions.values() if s.observation is not None)
+        return {(identity.family, identity.order_id): identity for identity in identities}

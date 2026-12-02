@@ -3,6 +3,8 @@ from dataclasses import replace
 import pytest
 from requests.exceptions import Timeout
 
+from binance_bot.models import ProtectionSubmissionState
+
 from .test_entry_ownership import api_error, assert_no_cleanup, signal
 from .test_protection_ownership import ExchangeScenario
 
@@ -29,7 +31,7 @@ def test_protection_covers_long_and_short_in_each_mode(dual, side, stop_kind):
     assert scenario.service.ensure_protection(context)
     scenario.service.monitor_once()
     assert len(scenario.writes) == (2 if stop_kind == "close-all" else 3)
-    assert not context.unresolved_protection
+    assert all(s.state is not ProtectionSubmissionState.UNRESOLVED for s in context.protection_submissions.values())
 
 
 @pytest.mark.parametrize("remaining,expected", [("5", False), ("1", True), ("0.5", False)])
@@ -137,7 +139,7 @@ def test_untrustworthy_tp_blocks_missing_stop(updates):
     scenario.algo["BTCUSDT"].clear()
     scenario.service.monitor_once()
 
-    assert "(take-profit=unknown, stop-loss=absent)" in scenario.alerts[-1]
+    assert "(take-profit=unknown, stop-loss=unknown)" in scenario.alerts[-1]
     assert len(scenario.writes) == 2
     assert scenario.service._active["BTCUSDT"] is context
 
@@ -157,11 +159,11 @@ def test_untrustworthy_stop_blocks_missing_tp_and_stays_unknown_if_it_disappears
     scenario.algo["BTCUSDT"][0].update(updates)
     scenario.service.monitor_once()
 
-    assert "(take-profit=absent, stop-loss=unknown)" in scenario.alerts[-1]
+    assert "(take-profit=unknown, stop-loss=unknown)" in scenario.alerts[-1]
     assert len(scenario.writes) == 2
     scenario.algo["BTCUSDT"].clear()
     scenario.service.monitor_once()
-    assert "(take-profit=absent, stop-loss=unknown)" in scenario.alerts[-1]
+    assert "(take-profit=unknown, stop-loss=unknown)" in scenario.alerts[-1]
     assert len(scenario.writes) == 2
     assert scenario.service._active["BTCUSDT"] is context
 
@@ -216,9 +218,10 @@ def test_present_inadequate_tp_does_not_get_replaced_when_genuinely_missing_stop
     scenario = ExchangeScenario()
     context = scenario.service.execute(signal())
     scenario.ordinary["BTCUSDT"][0]["origQty"] = "4"
-    scenario.algo["BTCUSDT"].clear()
+    scenario.retire("algo")
 
     assert not scenario.service.ensure_protection(context)
+    assert not scenario.service.ensure_protection(context, reconcile=True)
     assert [write["type"] for write in scenario.writes] == ["LIMIT", "STOP_MARKET", "STOP_MARKET"]
     assert "(take-profit=inadequate, stop-loss=verified)" in scenario.alerts[-1]
     assert_no_cleanup(scenario.client)
@@ -291,7 +294,8 @@ def test_empty_snapshot_cannot_resolve_ambiguous_protection_submission(leg):
 
     scenario.on_protection = lose_ack
     context = scenario.service.execute(signal())
-    assert context.unknown_protection_family == ("ordinary" if leg == "LIMIT" else "algo")
+    pending = [s for s in context.protection_submissions.values() if s.observation is None]
+    assert [s.intent.family for s in pending] == ["ordinary" if leg == "LIMIT" else "algo"]
     assert any("Protection submission outcome unknown" in alert for alert in scenario.alerts)
     scenario.service.monitor_once()
     assert len(scenario.writes) == (1 if leg == "LIMIT" else 2)

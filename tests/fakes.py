@@ -1,17 +1,19 @@
 from decimal import Decimal as D
-from binance_bot.exchange import Filters
-from binance_bot.models import OrderIdentity, Position
+from binance_bot.exchange import ExchangeError, Filters, protection_observation
+from binance_bot.models import OrderIdentity, Position, ProtectionIntent
 
 
-def protection_response(args, order_id, client_id):
+def protection_response(args, order_id, client_id=None):
     fields = dict(symbol=args["symbol"], side=args["side"], positionSide=args.get("positionSide", "BOTH"),
                   reduceOnly=args.get("reduceOnly", False), closePosition=args.get("closePosition", False))
     if args["type"] == "LIMIT":
-        return dict(fields, orderId=order_id, clientOrderId=client_id, type="LIMIT", origType="LIMIT",
+        return dict(fields, orderId=order_id, clientOrderId=client_id or args["newClientOrderId"],
+                    type="LIMIT", origType="LIMIT",
                     price=args["price"], origQty=args["quantity"], executedQty="0", status="NEW",
                     timeInForce=args["timeInForce"], goodTillDate=0)
-    return dict(fields, algoId=order_id, clientAlgoId=client_id, algoType="CONDITIONAL", orderType="STOP_MARKET",
-                algoStatus="NEW", triggerPrice=args["stopPrice"], workingType=args["workingType"],
+    return dict(fields, algoId=order_id, clientAlgoId=client_id or args["clientAlgoId"],
+                algoType="CONDITIONAL", orderType="STOP_MARKET",
+                algoStatus="NEW", triggerPrice=args["triggerPrice"], workingType=args["workingType"],
                 priceProtect=False, quantity=args.get("quantity", "0"), actualOrderId="", triggerTime=0)
 
 
@@ -19,6 +21,7 @@ class FakeExchange:
     def __init__(self):
         self.created, self.protections, self.cancellations = [], [], []
         self.orders = []
+        self.terminal_protection = {}
         self.snapshot = Position(D(0), D(0))
         self.fill = dict(orderId=1, status="FILLED", executedQty="5", avgPrice="110")
         self.position_error = self.orders_error = None
@@ -67,7 +70,19 @@ class FakeExchange:
     def cancel_all(self, symbol):
         self.cancellations.append(symbol)
 
-    def protect(self, intent, quantity, tp, sl, *, acknowledge, recheck_stop, submission_unknown,
+    def retire_protection(self, order):
+        identity = order["identity"]
+        status_field = "status" if identity.family == "ordinary" else "algoStatus"
+        self.terminal_protection[identity.client_id] = dict(order, **{status_field: "CANCELED"})
+        self.orders.remove(order)
+
+    def protection_order(self, intent):
+        order = self.terminal_protection.get(intent.client_id)
+        if order is None:
+            raise ExchangeError("Synthetic order not found")
+        return protection_observation(order, intent, "Synthetic lookup")
+
+    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, recheck_stop,
                 place_tp=True, place_sl=True):
         self.protections.append((quantity, tp, sl, place_tp, place_sl))
         side = "SELL" if intent.side == "BUY" else "BUY"
@@ -77,13 +92,17 @@ class FakeExchange:
             identity = OrderIdentity("ordinary", len(self.protections) + 1, f"tp-{len(self.protections)}")
             args = dict(common, type="LIMIT", timeInForce="GTC", price=filters.price(tp),
                         quantity=filters.quantity(quantity), reduceOnly=intent.position_side == "BOTH")
-            self.orders.append(dict(protection_response(args, identity.order_id, identity.client_id),
-                                    identity=identity))
-            acknowledge(identity)
+            submission = register(ProtectionIntent(intent, "ordinary", identity.client_id,
+                                                    args["price"], args["quantity"]))
+            row = protection_response(args, identity.order_id, identity.client_id)
+            self.orders.append(dict(row, identity=identity))
+            acknowledge(submission, protection_observation(row, submission.intent, "Synthetic acknowledgement"))
         if place_sl and (not place_tp or recheck_stop() > 0):
             identity = OrderIdentity("algo", len(self.protections) + 1, f"sl-{len(self.protections)}")
-            args = dict(common, type="STOP_MARKET", stopPrice=filters.price(sl), workingType="MARK_PRICE",
+            args = dict(common, type="STOP_MARKET", triggerPrice=filters.price(sl), workingType="MARK_PRICE",
                         closePosition=True)
-            self.orders.append(dict(protection_response(args, identity.order_id, identity.client_id),
-                                    type="STOP_MARKET", identity=identity))
-            acknowledge(identity)
+            submission = register(ProtectionIntent(intent, "algo", identity.client_id,
+                                                    args["triggerPrice"], None, args["workingType"]))
+            row = protection_response(args, identity.order_id, identity.client_id)
+            self.orders.append(dict(row, type="STOP_MARKET", identity=identity))
+            acknowledge(submission, protection_observation(row, submission.intent, "Synthetic acknowledgement"))
