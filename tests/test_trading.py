@@ -57,18 +57,20 @@ def test_position_failure_never_cleans():
 @pytest.mark.parametrize("failure", ["position_error", "orders_error"])
 def test_unknown_state_never_recreates_protection(failure):
     service, exchange, signal = setup()
+    context = service.execute(signal)
+    exchange.orders.clear()
     setattr(exchange, failure, ExchangeError("offline"))
     with pytest.raises(ExchangeError):
-        service.ensure_protection(ActiveOrder(signal, 1, average=D("110")))
-    assert not exchange.protections and not exchange.cancellations
+        service.ensure_protection(context)
+    assert len(exchange.protections) == 1 and not exchange.cancellations
 
 
 def test_missing_sl_does_not_duplicate_tp():
     service, exchange, signal = setup()
-    exchange.snapshot = Position(D(5), D(0))
-    exchange.orders = [dict(side="SELL", type="LIMIT", price="111.1")]
-    service.ensure_protection(ActiveOrder(signal, 1, average=D("110")))
-    assert exchange.protections[0][3:] == (False, True)
+    context = service.execute(signal)
+    exchange.orders = [order for order in exchange.orders if order["type"] == "LIMIT"]
+    service.ensure_protection(context)
+    assert exchange.protections[1][3:] == (False, True)
 
 
 def test_partial_fill_canceled_before_protection():

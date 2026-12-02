@@ -108,15 +108,18 @@ def test_accepted_entry_with_lost_acknowledgement_reconciles_same_intent():
     client.futures_position_information.side_effect = None
     client.futures_position_information.return_value = position_rows(long="5")
     client.futures_get_open_orders.return_value = [
-        dict(symbol="BTCUSDT", orderId=7, side="SELL", positionSide="BOTH", type="LIMIT", price="101")]
+        dict(symbol="BTCUSDT", orderId=7, clientOrderId="manual-tp", side="SELL", positionSide="BOTH",
+             type="LIMIT", price="101")]
     client.futures_get_open_algo_orders.return_value = [
-        dict(symbol="BTCUSDT", algoId=8, side="SELL", positionSide="BOTH", orderType="STOP_MARKET", triggerPrice="99")]
+        dict(symbol="BTCUSDT", algoId=8, clientAlgoId="manual-sl", side="SELL", positionSide="BOTH",
+             orderType="STOP_MARKET", triggerPrice="99")]
     service.monitor_once()
     service.monitor_once()
 
     assert service._active == {"BTCUSDT": context}
     assert context.order_id == 42 and context.entry_state == EntryState.CONFIRMED
     assert context.filled == 5 and context.average == 100
+    assert context.ownership_conflict == "unattributed ordinary order 7"
     assert any("Filled qty=" in alert for alert in alerts)
     assert service.execute(signal("short")) is None
     client.futures_get_order.assert_called_once_with(symbol="BTCUSDT", origClientOrderId=accepted["clientOrderId"])
@@ -303,9 +306,9 @@ def test_programming_failure_at_submission_surfaces_and_preserves_intent():
     (True, "futures_position_information", position_rows(dual=True)[:1]),
     (True, "futures_position_information", position_rows(dual=True, short="-1")),
     (False, "futures_get_open_orders", [dict(symbol="BTCUSDT", orderId=7, side="SELL", positionSide="BOTH",
-                                             type="LIMIT", price="101")]),
+                                             clientOrderId="manual-tp", type="LIMIT", price="101")]),
     (True, "futures_get_open_algo_orders", [dict(symbol="BTCUSDT", algoId=8, side="SELL", positionSide="LONG",
-                                                 orderType="STOP_MARKET", triggerPrice="99")]),
+                                                 clientAlgoId="manual-sl", orderType="STOP_MARKET", triggerPrice="99")]),
     (False, "futures_get_open_orders", None),
     (False, "futures_get_open_algo_orders", {"orders": []}),
 ])
@@ -324,7 +327,7 @@ def test_exposure_orders_or_unknown_snapshots_block_admission(dual, endpoint, re
 
 
 @pytest.mark.parametrize("lost_ack", [False, True])
-def test_terminal_zero_fill_retains_ownership_until_orders_and_exposure_clear(lost_ack):
+def test_terminal_zero_fill_retains_conflict_after_foreign_orders_clear(lost_ack):
     service, client, _, _ = entry_setup()
     canceled = {}
 
@@ -337,23 +340,22 @@ def test_terminal_zero_fill_retains_ownership_until_orders_and_exposure_clear(lo
     client.futures_create_order.side_effect = create
     client.futures_get_order.return_value = canceled
     client.futures_get_open_algo_orders.side_effect = [[], [
-        dict(symbol="BTCUSDT", algoId=8, side="SELL", positionSide="BOTH", orderType="STOP_MARKET", triggerPrice="99")]]
+        dict(symbol="BTCUSDT", algoId=8, clientAlgoId="manual-sl", side="SELL", positionSide="BOTH",
+             orderType="STOP_MARKET", triggerPrice="99")]]
     context = service.execute(signal())
     if lost_ack:
         service.monitor_once()
     assert context.entry_state == EntryState.NO_FILL and context.order_id == 42
+    assert context.ownership_conflict == "unattributed algo order 8"
     assert service._active == {"BTCUSDT": context}
     assert service.execute(signal("short")) is None
     assert_no_cleanup(client)
 
     client.futures_get_open_algo_orders.side_effect = None
     client.futures_position_information.side_effect = None
-    client.futures_position_information.return_value = position_rows(long="1")
-    service.monitor_once()
-    assert service._active == {"BTCUSDT": context}
     client.futures_position_information.return_value = position_rows()
     service.monitor_once()
-    assert not service._active
+    assert service._active == {"BTCUSDT": context}
     client.futures_get_order.assert_called_once()
     client.futures_create_order.assert_called_once()
     assert_no_cleanup(client)

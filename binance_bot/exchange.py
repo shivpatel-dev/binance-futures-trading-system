@@ -5,7 +5,7 @@ import re
 import threading
 import time
 
-from .models import Position, Side
+from .models import OrderIdentity, Position
 
 
 TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
@@ -100,6 +100,16 @@ def _validate_open_order(data, operation):
         raise ExchangeError(f"{operation}: invalid order fields")
     if order_type == "LIMIT" and _remote_decimal(data, "price", operation) <= 0:
         raise ExchangeError(f"{operation}: invalid price")
+
+
+def _order_identity(data, family, operation):
+    id_field, client_field = ("orderId", "clientOrderId") if family == "ordinary" else ("algoId", "clientAlgoId")
+    order_id, client_id = data.get(id_field), data.get(client_field)
+    if type(order_id) is not int or order_id <= 0:
+        raise ExchangeError(f"{operation}: invalid {id_field}")
+    if not isinstance(client_id, str) or not client_id.strip():
+        raise ExchangeError(f"{operation}: invalid {client_field}")
+    return OrderIdentity(family, order_id, client_id)
 
 
 def round_to_step(value: Decimal, step: Decimal, *, up=False) -> Decimal:
@@ -254,10 +264,19 @@ class BinanceExchange:
         normalized = [dict(row, type=row.get("orderType", row.get("type")),
                            stopPrice=row.get("triggerPrice", row.get("stopPrice", "0")))
                       for row in conditional]
-        for rows, operation in ((orders, "Open orders"), (normalized, "Open algo orders")):
+        result = []
+        for rows, family, operation in ((orders, "ordinary", "Open orders"),
+                                        (normalized, "algo", "Open algo orders")):
+            order_ids, client_ids = set(), set()
             for row in rows:
                 _validate_open_order(row, operation)
-        return orders + normalized
+                identity = _order_identity(row, family, operation)
+                if identity.order_id in order_ids or identity.client_id in client_ids:
+                    raise ExchangeError(f"{operation}: duplicate order identity")
+                order_ids.add(identity.order_id)
+                client_ids.add(identity.client_id)
+                result.append(dict(row, identity=identity))
+        return result
 
     def leverage(self, symbol, leverage):
         method = "futures_change_leverage"
@@ -319,31 +338,42 @@ class BinanceExchange:
             if not isinstance(data, dict) or type(data.get("code")) is not int or data["code"] != 200:
                 raise ExchangeError(f"{method}: invalid cancellation acknowledgement")
 
-    def protect(self, signal, quantity, tp, sl, *, place_tp=True, place_sl=True):
-        filters = self.filters(signal.symbol)
-        args = dict(symbol=signal.symbol, side="SELL" if signal.side == Side.LONG else "BUY")
-        if self.dual_side():
-            args["positionSide"] = signal.side.value
+    def _submit_protection(self, family, position_side, **args):
+        method = "futures_create_order"
+        id_field, type_field = ("orderId", "type") if family == "ordinary" else ("algoId", "orderType")
+        data = self._order_call(method, mutation=True, id_field=id_field, **args)
+        if (data.get("side") != args["side"] or data.get("positionSide") != position_side
+                or data.get(type_field) != args["type"]):
+            raise ExchangeError(f"{method}: response does not match protection intent")
+        return _order_identity(data, family, method)
+
+    def protect(self, intent, quantity, tp, sl, *, acknowledge, recheck_stop, place_tp=True, place_sl=True):
+        filters = self.filters(intent.signal.symbol)
+        args = dict(symbol=intent.signal.symbol, side="SELL" if intent.side == "BUY" else "BUY")
+        position_side = intent.position_side
+        if position_side != "BOTH":
+            args["positionSide"] = position_side
         else:
             args["reduceOnly"] = True
         if place_tp:
-            self._order_call("futures_create_order", mutation=True, **args, type="LIMIT", timeInForce="GTC",
-                             price=filters.price(tp), quantity=filters.quantity(quantity))
-        if place_sl:
-            # closePosition works in both modes; reduceOnly is forbidden in hedge mode.
-            args.pop("reduceOnly", None)
-            try:
-                self._order_call("futures_create_order", mutation=True, id_field="algoId", **args,
-                                 type="STOP_MARKET", stopPrice=filters.price(sl), closePosition=True,
-                                 workingType=self.config.working_type)
-            except OrderRejected:
-                # Preserve quantity fallback only for explicit incompatible-parameter
-                # rejection, never for ambiguous transport failures or trigger errors.
-                if not self.dual_side():
-                    args["reduceOnly"] = True
-                self._order_call("futures_create_order", mutation=True, id_field="algoId", **args,
-                                 type="STOP_MARKET", stopPrice=filters.price(sl), quantity=filters.quantity(quantity),
-                                 workingType=self.config.working_type)
+            acknowledge(self._submit_protection("ordinary", position_side, **args, type="LIMIT", timeInForce="GTC",
+                                                price=filters.price(tp), quantity=filters.quantity(quantity)))
+        if not place_sl or (place_tp and recheck_stop() <= 0):
+            return
+        # closePosition works in both modes; reduceOnly is forbidden in hedge mode.
+        args.pop("reduceOnly", None)
+        args.update(type="STOP_MARKET", stopPrice=filters.price(sl), workingType=self.config.working_type)
+        try:
+            identity = self._submit_protection("algo", position_side, **args, closePosition=True)
+        except OrderRejected:
+            # Only an explicit incompatible-parameter rejection permits a quantity fallback.
+            quantity = recheck_stop()
+            if quantity <= 0:
+                return
+            if position_side == "BOTH":
+                args["reduceOnly"] = True
+            identity = self._submit_protection("algo", position_side, **args, quantity=filters.quantity(quantity))
+        acknowledge(identity)
 
     def start_stream(self, callback):
         if self.config.dry_run or not self.config.websocket_enabled:

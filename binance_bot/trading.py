@@ -241,7 +241,7 @@ class TradingService:
     def _attach_entry_protection(self, context):
         quantity = context.observed_quantity
         # Query before any attachment, including after an ambiguous prior write.
-        self.ensure_protection(context, filled_quantity=quantity)
+        self.ensure_protection(context)
         context.filled = quantity
         context.protection_until = self.clock() + 600
         self.alert(f"[{context.signal.symbol}] Filled qty={quantity} average={context.average}")
@@ -272,14 +272,17 @@ class TradingService:
         with self._symbol_lock(symbol):
             with self._lock:
                 context = self._active.get(symbol)
-            if context is None or context.entry_state in {EntryState.RESERVED, EntryState.UNCERTAIN}:
+            if context is None or context.intent is None:
                 return False
-            if context.entry_state == EntryState.CONFIRMED and context.filled == 0:
+            if context.entry_state != EntryState.NO_FILL and not (context.terminal_fill_ready and context.filled > 0):
                 return False
-            dual = self.exchange.dual_side(refresh=True)
-            if not self.exchange.position(symbol, dual=dual).flat:
+            quantity = self._attributable_quantity(context)
+            if quantity is None or quantity > 0:
                 return False
-            if self.exchange.open_orders(symbol):
+            orders = self._owned_open_orders(context)
+            if orders is None:
+                return False
+            if orders:
                 if not context.cleanup_alerted:
                     self.alert(f"[{symbol}] Flat with outstanding orders; ownership retained for operator review")
                     context.cleanup_alerted = True
@@ -294,36 +297,108 @@ class TradingService:
         except ExchangeError:
             self.alert(f"[{symbol}] Cleanup deferred: exchange state unavailable")
 
-    def ensure_protection(self, context, *, filled_quantity=None):
+    def _record_ownership_conflict(self, context, reason):
+        if context.ownership_conflict is None:
+            context.ownership_conflict = reason
+            self.alert(f"[{context.signal.symbol}] Ownership conflict for entry {context.intent.client_order_id} "
+                       f"orderId={context.order_id}: {reason}; reservation retained, operator reconciliation required")
+
+    def _attributable_quantity(self, context):
+        if context.ownership_conflict is not None:
+            return None
+        symbol = context.signal.symbol
+        dual = self.exchange.dual_side(refresh=True)
+        if dual != (context.intent.position_side != "BOTH"):
+            self._record_ownership_conflict(context, "position mode differs from entry intent")
+            return None
+        position = self.exchange.position(symbol, dual=dual)
+        quantity = position.quantity(context.signal.side)
+        opposite = position.short if context.signal.side == Side.LONG else position.long
+        if opposite > 0:
+            self._record_ownership_conflict(context, "unexpected opposite-side exposure")
+            return None
+        if quantity > context.observed_quantity:
+            self._record_ownership_conflict(context, "exposure exceeds verified entry fill")
+            return None
+        if context.remaining_exposure is not None and quantity > context.remaining_exposure:
+            self._record_ownership_conflict(context, "exposure increased after an observed reduction")
+            return None
+        context.remaining_exposure = quantity
+        return quantity
+
+    def _owned_open_orders(self, context):
+        orders = self.exchange.open_orders(context.signal.symbol)
+        close_side = "SELL" if context.intent.side == "BUY" else "BUY"
+        for order in orders:
+            identity = order["identity"]
+            if context.protection_identities.get((identity.family, identity.order_id)) != identity:
+                self._record_ownership_conflict(context, f"unattributed {identity.family} order {identity.order_id}")
+                return None
+            expected_type = "LIMIT" if identity.family == "ordinary" else "STOP_MARKET"
+            if (order["side"] != close_side or order["positionSide"] != context.intent.position_side
+                    or order["type"] != expected_type):
+                self._record_ownership_conflict(context, f"{identity.family} order {identity.order_id} contradicts protection intent")
+                return None
+        return orders
+
+    def _ownership_snapshot(self, context):
+        quantity = self._attributable_quantity(context)
+        if quantity is None:
+            return None
+        orders = self._owned_open_orders(context)
+        if orders is None:
+            return None
+        return quantity, orders
+
+    def _record_protection_identity(self, context, identity):
+        key = identity.family, identity.order_id
+        if key in context.protection_identities or (identity.family == "ordinary" and identity.order_id == context.order_id):
+            self._record_ownership_conflict(context, f"reused {identity.family} order identity {identity.order_id}")
+            return
+        context.protection_identities[key] = identity
+
+    def ensure_protection(self, context):
         if self.config.dry_run:
             return False
         signal = context.signal
         with self._symbol_lock(signal.symbol):
-            position = self.exchange.position(signal.symbol)
-            orders = self.exchange.open_orders(signal.symbol)
-            # Both reads must succeed. No mutation follows unknown position/orders.
-            quantity = position.quantity(signal.side)
-            if filled_quantity is not None:
-                quantity = min(quantity, filled_quantity)
+            with self._lock:
+                if self._active.get(signal.symbol) is not context:
+                    return False
+            if context.intent is None or not context.terminal_fill_ready:
+                return False
+            snapshot = self._ownership_snapshot(context)
+            if snapshot is None:
+                return False
+            quantity, orders = snapshot
             if quantity <= 0:
                 return False
             tp, sl = protection_prices(context.average, signal.side, self.config.tpsl_pct)
             filters = self.exchange.filters(signal.symbol)
-            close_side = "SELL" if signal.side == Side.LONG else "BUY"
-            matching = [order for order in orders if order.get("side") == close_side
-                        and order.get("positionSide", "BOTH") in {"BOTH", signal.side.value}]
-            has_tp = any(order.get("type") == "LIMIT" and filters.price(order.get("price", 0)) == filters.price(tp)
-                         for order in matching)
-            has_sl = any(order.get("type") in {"STOP", "STOP_MARKET"} for order in matching)
+
+            def protection_presence(orders):
+                has_tp = any(order["type"] == "LIMIT" and filters.price(order["price"]) == filters.price(tp)
+                             for order in orders)
+                has_sl = any(order["type"] == "STOP_MARKET" for order in orders)
+                return has_tp, has_sl
+
+            def recheck_stop():
+                current = self._ownership_snapshot(context)
+                if current is None or protection_presence(current[1])[1]:
+                    return Decimal(0)
+                return current[0]
+
+            has_tp, has_sl = protection_presence(orders)
             if not (has_tp and has_sl):
-                self.exchange.protect(signal, quantity, tp, sl, place_tp=not has_tp, place_sl=not has_sl)
-                # Re-query to verify, but never repeat an unconfirmed write in this call.
-                orders = self.exchange.open_orders(signal.symbol)
-                matching = [order for order in orders if order.get("side") == close_side
-                            and order.get("positionSide", "BOTH") in {"BOTH", signal.side.value}]
-                has_tp = any(order.get("type") == "LIMIT" and filters.price(order.get("price", 0)) == filters.price(tp)
-                             for order in matching)
-                has_sl = any(order.get("type") in {"STOP", "STOP_MARKET"} for order in matching)
+                self.exchange.protect(
+                    context.intent, quantity, tp, sl, place_tp=not has_tp, place_sl=not has_sl,
+                    acknowledge=lambda identity: self._record_protection_identity(context, identity),
+                    recheck_stop=recheck_stop,
+                )
+                snapshot = self._ownership_snapshot(context)
+                if snapshot is None or snapshot[0] <= 0:
+                    return False
+                has_tp, has_sl = protection_presence(snapshot[1])
             if not (has_tp and has_sl):
                 self.alert(f"[{signal.symbol}] Protection not confirmed")
             return has_tp and has_sl
