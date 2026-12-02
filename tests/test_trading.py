@@ -36,13 +36,18 @@ def test_uses_actual_average_and_no_duplicate_ws_protection(side, tp, sl):
 
 def test_confirmed_flat_cleanup():
     service, exchange, signal = setup()
+    service.execute(signal)
     exchange.snapshot = Position(D(0), D(0))
+    assert not service.cleanup_if_flat(signal.symbol)
+    assert signal.symbol in service._active
+    exchange.orders.clear()
     assert service.cleanup_if_flat(signal.symbol)
-    assert exchange.cancellations == [signal.symbol]
+    assert not service._active and not exchange.cancellations
 
 
 def test_position_failure_never_cleans():
     service, exchange, signal = setup()
+    service.execute(signal)
     exchange.position_error = ExchangeError("offline")
     with pytest.raises(ExchangeError):
         service.cleanup_if_flat(signal.symbol)
@@ -60,6 +65,7 @@ def test_unknown_state_never_recreates_protection(failure):
 
 def test_missing_sl_does_not_duplicate_tp():
     service, exchange, signal = setup()
+    exchange.snapshot = Position(D(5), D(0))
     exchange.orders = [dict(side="SELL", type="LIMIT", price="111.1")]
     service.ensure_protection(ActiveOrder(signal, 1, average=D("110")))
     assert exchange.protections[0][3:] == (False, True)
@@ -99,7 +105,7 @@ def test_failed_monitor_lookup_does_not_cleanup_or_reprotect():
 
 def test_pending_entry_blocks_flat_cleanup():
     service, exchange, signal = setup()
-    service._active[1] = ActiveOrder(signal, 1)
+    service._active[signal.symbol] = ActiveOrder(signal, 1)
     exchange.snapshot = Position(D(0), D(0))
     assert not service.cleanup_if_flat(signal.symbol)
     assert not exchange.cancellations
@@ -156,6 +162,7 @@ def test_retry_only_transient_and_exhaustion():
 
 def test_programming_errors_surface():
     service, exchange, signal = setup()
+    service.execute(signal)
     exchange.position_error = TypeError("bug")
     with pytest.raises(TypeError):
         service.cleanup_if_flat(signal.symbol)

@@ -12,7 +12,7 @@ from binance.exceptions import BinanceAPIException
 from binance.client import Client
 from binance_bot.config import Config
 from binance_bot.exchange import BinanceExchange, ExchangeError
-from binance_bot.models import ActiveOrder
+from binance_bot.models import ActiveOrder, EntryIntent
 from binance_bot.signal_parser import parse_signal
 from binance_bot.trading import TradingService
 
@@ -62,8 +62,7 @@ def tracked_order(exchange, *, filled="0"):
     service = TradingService(exchange.config, exchange, alerts.append, clock=lambda: 0)
     signal = parse_signal("long BTCUSDT entry CMP")
     context = ActiveOrder(signal, 1, filled=D(filled), average=D("100"), protection_until=600)
-    service._active[1] = context
-    service._touched.add(signal.symbol)
+    service._active[signal.symbol] = context
     return service, context, alerts
 
 
@@ -86,8 +85,8 @@ def test_duplicate_position_rows_cannot_trigger_flat_cleanup(dual):
 
     service.monitor_once()
 
-    assert service._active == {1: context}
-    assert any("Cleanup deferred" in message for message in alerts)
+    assert service._active == {"BTCUSDT": context}
+    assert any("Monitor state unknown" in message and "Cleanup deferred" in message for message in alerts)
     client.futures_create_order.assert_not_called()
     client.futures_cancel_all_open_orders.assert_not_called()
     client.futures_cancel_all_algo_open_orders.assert_not_called()
@@ -100,9 +99,8 @@ def test_malformed_position_decimal_does_not_interrupt_monitor():
 
     service.monitor_once()
 
-    assert service._active == {1: context}
-    assert any("Monitor state unknown" in message for message in alerts)
-    assert any("Cleanup deferred" in message for message in alerts)
+    assert service._active == {"BTCUSDT": context}
+    assert any("Monitor state unknown" in message and "Cleanup deferred" in message for message in alerts)
     assert all("synthetic-private-value" not in message for message in alerts)
     client.futures_create_order.assert_not_called()
     client.futures_cancel_all_open_orders.assert_not_called()
@@ -115,7 +113,7 @@ def test_zero_fill_filled_order_keeps_pending_context():
 
     service.monitor_once()
 
-    assert service._active == {1: context}
+    assert service._active == {"BTCUSDT": context}
     assert any("Monitor state unknown" in message for message in alerts)
     client.futures_cancel_order.assert_not_called()
     client.futures_cancel_all_open_orders.assert_not_called()
@@ -217,7 +215,7 @@ def test_valid_zero_fill_terminal_order_retires_context(status):
     exchange, client = adapter()
     service, context, _ = tracked_order(exchange)
     client.futures_get_order.return_value = order_snapshot(status, "0")
-    assert service.reconcile(context)
+    service.monitor_once()
     assert not service._active
     client.futures_cancel_order.assert_not_called()
     client.futures_create_order.assert_not_called()
@@ -237,7 +235,7 @@ def test_invalid_post_cancel_read_keeps_pending_context(after_cancel):
 
     service.monitor_once()
 
-    assert service._active == {1: context}
+    assert service._active == {"BTCUSDT": context}
     assert context.filled == 0
     assert any("Monitor state unknown" in message for message in alerts)
     client.futures_cancel_order.assert_called_once_with(symbol="BTCUSDT", orderId=1)
@@ -282,7 +280,7 @@ def test_malformed_limit_price_does_not_authorize_protection(price):
 
     service.monitor_once()
 
-    assert service._active == {1: context}
+    assert service._active == {"BTCUSDT": context}
     assert any("Monitor state unknown" in message for message in alerts)
     client.futures_create_order.assert_not_called()
 
@@ -307,7 +305,7 @@ def test_order_lookup_programming_error_surfaces_from_monitor():
     client.futures_get_order.side_effect = TypeError("synthetic programming failure")
     with pytest.raises(TypeError, match="synthetic programming failure"):
         service.monitor_once()
-    assert service._active == {1: context}
+    assert service._active == {"BTCUSDT": context}
     client.futures_get_order.assert_called_once_with(symbol="BTCUSDT", orderId=1)
 
 
@@ -334,7 +332,8 @@ def test_algo_order_normalization_and_cleanup():
 def test_dry_run_adapter_blocks_all_writes():
     exchange, client = adapter(dry_run=True)
     signal = parse_signal("long BTCUSDT entry CMP")
-    for operation in (lambda: exchange.entry(signal, D(1)), lambda: exchange.leverage("BTCUSDT", 5),
+    intent = EntryIntent(signal, "test-entry", "1.000", "BOTH")
+    for operation in (lambda: exchange.entry(intent), lambda: exchange.leverage("BTCUSDT", 5),
                       lambda: exchange.cancel_all("BTCUSDT"), lambda: exchange.cancel_order("BTCUSDT", 1),
                       lambda: exchange.protect(signal, D(1), D(101), D(99))):
         with pytest.raises(ExchangeError):
@@ -360,7 +359,7 @@ def test_ambiguous_write_is_never_replayed():
     exchange, client = adapter()
     client.futures_create_order.side_effect = Timeout()
     with pytest.raises(ExchangeError):
-        exchange.entry(parse_signal("long BTCUSDT entry CMP"), D(1))
+        exchange.entry(EntryIntent(parse_signal("long BTCUSDT entry CMP"), "test-entry", "1.000", "BOTH"))
     assert client.futures_create_order.call_count == 1
 
 
@@ -452,7 +451,7 @@ def test_invalid_entry_acknowledgement_is_ambiguous_and_never_replayed(response)
     exchange, client = adapter()
     client.futures_create_order.return_value = response
     with pytest.raises(ExchangeError) as caught:
-        exchange.entry(parse_signal("long BTCUSDT entry CMP"), D(1))
+        exchange.entry(EntryIntent(parse_signal("long BTCUSDT entry CMP"), "test-entry", "1.000", "BOTH"))
     assert type(caught.value) is ExchangeError
     client.futures_create_order.assert_called_once()
 
@@ -596,6 +595,13 @@ def test_installed_sdk_routes_conditional_orders_and_v2_without_network():
             client._request = Mock(return_value=[])
             client.futures_position_information(symbol="BTCUSDT", version=2)
             assert "/fapi/v2/positionRisk" in client._request.call_args.args[1]
+            client.futures_create_order(symbol="BTCUSDT", type="MARKET", newClientOrderId="test-entry")
+            args, kwargs = client._request.call_args
+            assert args[1].endswith("/fapi/v1/order") and kwargs["data"]["newClientOrderId"] == "test-entry"
+            client.futures_get_order(symbol="BTCUSDT", origClientOrderId="test-entry")
+            args, kwargs = client._request.call_args
+            assert args[1].endswith("/fapi/v1/order")
+            assert kwargs["data"] == {"symbol": "BTCUSDT", "origClientOrderId": "test-entry"}
             client.futures_create_order(symbol="BTCUSDT", type="STOP_MARKET", stopPrice="99", closePosition=True)
             args, kwargs = client._request.call_args
             assert "/algoOrder" in args[1] and kwargs["data"]["triggerPrice"] == "99"

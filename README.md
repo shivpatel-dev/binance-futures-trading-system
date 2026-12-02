@@ -23,13 +23,13 @@ Telegram new/edited message
 - `app.py`: configuration, logging, clients, bounded trading worker pool, monitor and shutdown.
 - `binance_futures_bot.py`: compatibility launcher only.
 
-Imports start no clients, threads, logging files or network connections. Telegram uses asyncio; blocking exchange work runs in worker threads. A runtime-owned monitor checks protection every five seconds (up to ten minutes after fill) and continues flat-position cleanup for tracked symbols. Websocket events wake that same monitor; they do not independently create orders. Shutdown stops workers, the monitor, websocket and clients; it does not liquidate positions or cancel protection.
+Imports start no clients, threads, logging files or network connections. Telegram uses asyncio; blocking exchange work runs in worker threads. A runtime-owned monitor reconciles uncertain entries, checks protection every five seconds (up to ten minutes after fill), and checks tracked symbols for release. Websocket events wake that same monitor; they do not independently create orders. Shutdown stops workers, the monitor, websocket and clients; it does not liquidate positions or cancel protection.
 
 Trading workers and the protection monitor share one synchronous Binance SDK client through the exchange adapter. The adapter serializes each SDK request attempt through response parsing and serializes closing the HTTP session with those attempts. This keeps the existing client and connection pool under one owner. Separate clients could run requests in parallel but would require managing additional sessions and their shutdown. A slow SDK request can delay other synchronous requests, including monitor reads. The request lock is released before retry backoff and does not cover lifecycle waits, websocket work, or multi-request operations as a group.
 
 The adapter checks the response symbol on symbol-scoped reads and mutations that echo it. Single-order queries and cancellations also check the requested order ID. New regular and conditional orders return an exchange-assigned `orderId` and `algoId`, respectively. Bulk cancellations return a success code without a symbol or order ID. A missing or mismatched mutation acknowledgement leaves the outcome unknown and does not trigger an immediate retry or the stop-order fallback.
 
-The approved policy for future entry admission and position ownership is documented in [Entry admission and position ownership](docs/ENTRY_OWNERSHIP.md).
+The service reserves each symbol before a market entry and uses the original client order ID to reconcile ambiguous submissions. Fresh entry requires flat positions in the current position mode and empty ordinary and algo open-order snapshots. See the policy, implemented lifecycle, and escalation procedure in [Entry admission and position ownership](docs/ENTRY_OWNERSHIP.md).
 
 ## Safety modes
 
@@ -45,7 +45,7 @@ Entry reconciliation checks the order status and original and executed quantitie
 
 Position and open-order reads must both succeed before protection changes. The adapter validates the side, position side, order type field, and applicable limit price used by the existing protection checks for regular and conditional orders. Invalid remote data is reported as an exchange error without including the payload. Local programming errors remain visible.
 
-Read retries are limited to transient transport/server/rate/time errors (three attempts, 0.6s then 1.2s backoff). Authentication, signature and programming errors are not retried. Mutations are not blindly replayed after an ambiguous response. An entry submission whose response is lost requires operator inspection; do not resubmit the signal blindly. No persistent recovery database is introduced.
+Read retries are limited to transient transport/server/rate/time errors (three attempts, 0.6s then 1.2s backoff). Authentication, signature and programming errors are not retried. Mutations are not blindly replayed after an ambiguous response. The monitor attempts bounded client-ID reconciliation and escalates if the submission remains unresolved. The symbol stays reserved for operator reconciliation.
 
 ## Setup
 
@@ -118,4 +118,4 @@ An earlier version of the system was deployed on a Hetzner cloud server and exer
 
 `.env`, environment variants, Telegram sessions, logs, virtual environments and test caches are ignored. `bot.log` is generated locally when the application starts; the previously tracked runtime log is removed. Raw ignored-message dumps are private and must not be published. No production credentials or session files are needed for tests.
 
-Exchange acceptance, permissions and websocket delivery have not been verified against a real account during this refactor. Use testnet, if needed, after offline tests. Restart recovery, durable deduplication, external/manual trading coordination and multiple overlapping signals for the same symbol retain limitations of the original in-memory design. Flat cleanup cancels all orders for a tracked symbol, so this system should not share those symbols with independent order managers. Persistent recovery, new strategies, exchanges, dashboards and infrastructure are outside issue #1.
+Exchange acceptance, permissions and websocket delivery require separate connected verification. Reservations are process-local and are lost on restart. Manual traders and other order managers must leave bot-owned symbols alone in the same account and exchange environment. Runtime cleanup releases a resolved symbol only after flat positions and empty ordinary and algo order snapshots are verified. Outstanding orders on a flat symbol require operator review. Ownership-scoped cancellation and persistent recovery remain future work.

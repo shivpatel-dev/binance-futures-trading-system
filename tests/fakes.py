@@ -7,7 +7,7 @@ class FakeExchange:
     def __init__(self):
         self.created, self.protections, self.cancellations = [], [], []
         self.orders = []
-        self.snapshot = Position(D("5"), D("5"))
+        self.snapshot = Position(D(0), D(0))
         self.fill = dict(orderId=1, status="FILLED", executedQty="5", avgPrice="110")
         self.position_error = self.orders_error = None
         self.marks = [D("100")]
@@ -21,7 +21,10 @@ class FakeExchange:
     def mark_price(self, symbol):
         return self.marks.pop(0) if len(self.marks) > 1 else self.marks[0]
 
-    def position(self, symbol):
+    def dual_side(self, *, refresh=False):
+        return False
+
+    def position(self, symbol, *, dual=None):
         if self.position_error:
             raise self.position_error
         return self.snapshot
@@ -34,11 +37,12 @@ class FakeExchange:
     def leverage(self, symbol, leverage):
         self.created.append(("leverage", leverage))
 
-    def entry(self, signal, quantity):
-        self.created.append(("entry", quantity))
+    def entry(self, intent):
+        self.created.append(("entry", intent.quantity))
+        self.snapshot = Position(D(5), D(0)) if intent.side == "BUY" else Position(D(0), D(5))
         return {"orderId": 1}
 
-    def order(self, symbol, order_id):
+    def order(self, symbol, order_id, *, intent=None):
         return self.fill.copy()
 
     def cancel_order(self, symbol, order_id):
