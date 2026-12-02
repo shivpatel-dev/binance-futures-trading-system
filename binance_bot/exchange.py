@@ -4,8 +4,9 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP, localcontex
 import re
 import threading
 import time
+from uuid import uuid4
 
-from .models import OrderIdentity, Position
+from .models import OrderIdentity, Position, ProtectionIntent, ProtectionObservation, ProtectionSubmissionState
 
 
 TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
@@ -15,6 +16,10 @@ _DECIMAL_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
 # Documented new-order rejections. A duplicate client ID or transport/server
 # error can leave an order under this identity and is deliberately excluded.
 _ENTRY_REJECTION_CODES = {-1102, -1106, -1121, -2010, -2019, -4131}
+_STOP_FALLBACK_CODES = {-1106, -4136}
+_PROTECTION_REJECTION_CODES = _STOP_FALLBACK_CODES | {-1102, -1121, -2019, -2021, -2022}
+_ALGO_TRIGGER_STATUSES = ("TRIGGERING", "TRIGGERED", "FINISHED", "REJECTED")
+_ALGO_TERMINAL_STATUSES = ("CANCELED", "EXPIRED")
 
 
 class ExchangeError(RuntimeError):
@@ -114,6 +119,13 @@ def _response_bool(data, field, operation):
     return value
 
 
+def remaining_quantity(original, executed):
+    with localcontext() as arithmetic:
+        scale = min(original.as_tuple().exponent, executed.as_tuple().exponent)
+        arithmetic.prec = max(arithmetic.prec, original.adjusted() - scale + 1)
+        return original - executed
+
+
 def take_profit_covers(order, price, quantity, position_side):
     """Evaluate an owned ordinary LIMIT order against the observed exposure."""
     operation = "Take-profit snapshot"
@@ -130,11 +142,7 @@ def take_profit_covers(order, price, quantity, position_side):
         expiry = order["goodTillDate"]
         if type(expiry) is not int or expiry != 0:
             raise ExchangeError(f"{operation}: inconsistent GTC expiry")
-    with localcontext() as arithmetic:
-        scale = min(original.as_tuple().exponent, executed.as_tuple().exponent)
-        arithmetic.prec = max(arithmetic.prec, original.adjusted() - scale + 1)
-        remaining = original - executed
-    return (time_in_force == "GTC" and limit == price and remaining == quantity
+    return (time_in_force == "GTC" and limit == price and remaining_quantity(original, executed) == quantity
             and reduce_only == (position_side == "BOTH"))
 
 
@@ -179,6 +187,61 @@ def _order_identity(data, family, operation):
     return OrderIdentity(family, order_id, client_id)
 
 
+def algo_trigger_evidence(data):
+    trigger_time = data.get("triggerTime")
+    return (data.get("algoStatus") in _ALGO_TRIGGER_STATUSES
+            or bool(data.get("actualOrderId"))
+            or (type(trigger_time) is int and trigger_time > 0)
+            or bool(data.get("actualType"))
+            or _remote_decimal(data, "actualQty", "Stop trigger history", default="0") != 0
+            or _remote_decimal(data, "actualPrice", "Stop trigger history", default="0") != 0)
+
+
+def protection_observation(data, intent, operation):
+    """Validate a placement acknowledgement or exact client-ID query response."""
+    _require_symbol(data, intent.entry.signal.symbol, operation)
+    identity = _order_identity(data, intent.family, operation)
+    if (identity.client_id != intent.client_id or data.get("side") != intent.side
+            or data.get("positionSide") != intent.entry.position_side
+            or _response_bool(data, "closePosition", operation) != intent.close_position
+            or _response_bool(data, "reduceOnly", operation) != intent.reduce_only):
+        raise ExchangeError(f"{operation}: response does not match protection intent")
+
+    if intent.family == "ordinary":
+        original, executed = _order_quantities(data, operation)
+        expiry = data.get("goodTillDate", 0)
+        if (any(field in data for field in ("algoId", "clientAlgoId", "algoType", "algoStatus", "orderType"))
+                or data.get("type") != intent.order_type or data.get("origType") != intent.order_type
+                or data.get("timeInForce") != "GTC" or original != Decimal(intent.quantity)
+                or _remote_decimal(data, "price", operation) != Decimal(intent.price)
+                or type(expiry) is not int or expiry != 0):
+            raise ExchangeError(f"{operation}: response does not match original limit intent")
+        status = data["status"]
+        return ProtectionObservation(identity, status, executed, terminal=status in TERMINAL_ORDER_STATUSES)
+
+    status = data.get("algoStatus")
+    if (any(field in data for field in ("orderId", "clientOrderId", "status"))
+            or data.get("orderType") != intent.order_type or data.get("type", intent.order_type) != intent.order_type
+            or data.get("algoType") != "CONDITIONAL"
+            or status not in ("NEW",) + _ALGO_TRIGGER_STATUSES + _ALGO_TERMINAL_STATUSES
+            or _remote_decimal(data, "triggerPrice", operation) != Decimal(intent.price)
+            or data.get("workingType") != intent.working_type
+            or _response_bool(data, "priceProtect", operation) != intent.price_protect
+            or _remote_decimal(data, "quantity", operation, default="0" if intent.close_position else None)
+            != Decimal(intent.quantity or "0")):
+        raise ExchangeError(f"{operation}: response does not match original stop intent")
+    trigger_time = data.get("triggerTime", 0)
+    actual_order = data.get("actualOrderId", "")
+    if type(trigger_time) is not int or trigger_time < 0 or not isinstance(actual_order, str):
+        raise ExchangeError(f"{operation}: invalid trigger history")
+    triggered = algo_trigger_evidence(data)
+    # A terminal algo can have triggered earlier. Require explicit untriggered
+    # evidence from the query, in addition to a terminal status.
+    terminal = (status in _ALGO_TERMINAL_STATUSES and not triggered
+                and data.get("actualOrderId") == "" and type(data.get("triggerTime")) is int)
+    return ProtectionObservation(identity, status, terminal=terminal, triggered=triggered)
+
+
 def round_to_step(value: Decimal, step: Decimal, *, up=False) -> Decimal:
     if step <= 0:
         raise ValueError("Exchange step must be positive")
@@ -217,7 +280,7 @@ class BinanceExchange:
         self._request_lock = threading.Lock()
         self._websocket = None
 
-    def _call(self, method, *, mutation=False, entry_submission=False, **kwargs):
+    def _call(self, method, *, mutation=False, entry_submission=False, protection_submission=False, **kwargs):
         from binance.exceptions import BinanceAPIException, BinanceOrderException, BinanceRequestException
         from requests.exceptions import ConnectionError, Timeout
 
@@ -240,6 +303,9 @@ class BinanceExchange:
         except BinanceAPIException as error:
             if entry_submission:
                 if error.status_code == 400 and error.code in _ENTRY_REJECTION_CODES:
+                    raise OrderRejected(error.code) from None
+            elif protection_submission:
+                if error.status_code == 400 and error.code in _PROTECTION_REJECTION_CODES:
                     raise OrderRejected(error.code) from None
             elif mutation and error.code in {-1106, -4136}:
                 raise OrderRejected(error.code) from None
@@ -358,12 +424,12 @@ class BinanceExchange:
             raise ExchangeError(f"{method}: missing or mismatched acknowledged leverage")
         return data
 
-    def _order_call(self, method, *, symbol, id_field="orderId", **kwargs):
+    def _order_call(self, method, *, symbol, **kwargs):
         data = self._call(method, symbol=symbol, **kwargs)
         _require_symbol(data, symbol, method)
-        actual = data.get(id_field)
+        actual = data.get("orderId")
         if type(actual) is not int or actual <= 0:
-            raise ExchangeError(f"{method}: invalid response {id_field}")
+            raise ExchangeError(f"{method}: invalid response orderId")
         if "orderId" in kwargs and str(actual) != str(kwargs["orderId"]):
             raise ExchangeError(f"{method}: mismatched response orderId")
         return data
@@ -409,52 +475,69 @@ class BinanceExchange:
             if not isinstance(data, dict) or type(data.get("code")) is not int or data["code"] != 200:
                 raise ExchangeError(f"{method}: invalid cancellation acknowledgement")
 
-    def _submit_protection(self, family, position_side, submission_unknown, **args):
+    def _submit_protection(self, intent, register, acknowledge):
         method = "futures_create_order"
-        id_field, type_field = ("orderId", "type") if family == "ordinary" else ("algoId", "orderType")
-        try:
-            data = self._order_call(method, mutation=True, id_field=id_field, **args)
-            if (data.get("side") != args["side"] or data.get("positionSide") != position_side
-                    or data.get(type_field) != args["type"]):
-                raise ExchangeError(f"{method}: response does not match protection intent")
-            return _order_identity(data, family, method)
-        except OrderRejected:
-            raise
-        except Exception:
-            # A failed response or local error may follow an accepted write.
-            submission_unknown(family)
-            raise
-
-    def protect(self, intent, quantity, tp, sl, *, acknowledge, recheck_stop, submission_unknown,
-                place_tp=True, place_sl=True):
-        filters = self.filters(intent.signal.symbol)
-        args = dict(symbol=intent.signal.symbol, side="SELL" if intent.side == "BUY" else "BUY")
-        position_side = intent.position_side
-        if position_side != "BOTH":
-            args["positionSide"] = position_side
-        else:
+        args = dict(symbol=intent.entry.signal.symbol, side=intent.side, type=intent.order_type)
+        if intent.entry.position_side != "BOTH":
+            args["positionSide"] = intent.entry.position_side
+        if intent.reduce_only:
             args["reduceOnly"] = True
+        if intent.quantity is not None:
+            args["quantity"] = intent.quantity
+        if intent.family == "ordinary":
+            args.update(newClientOrderId=intent.client_id, price=intent.price, timeInForce="GTC")
+        else:
+            args.update(clientAlgoId=intent.client_id, triggerPrice=intent.price, workingType=intent.working_type)
+            if intent.close_position:
+                args["closePosition"] = True
+
+        # Local preparation happens before registration. After registration, a
+        # failed reply or programming error can follow a successful write.
+        if not callable(getattr(self.client, method)):
+            raise TypeError("Protection submission SDK method is not callable")
+        submission = register(intent)
+        try:
+            data = self._call(method, mutation=True, protection_submission=True, **args)
+        except OrderRejected:
+            submission.state = ProtectionSubmissionState.REJECTED
+            raise
+        acknowledge(submission, protection_observation(data, intent, method))
+
+    def protection_order(self, intent):
+        if intent.family == "ordinary":
+            method = "futures_get_order"
+            data = self._call(method, symbol=intent.entry.signal.symbol, origClientOrderId=intent.client_id)
+        else:
+            method = "futures_get_algo_order"
+            data = self._call(method, clientAlgoId=intent.client_id)
+        return protection_observation(data, intent, method)
+
+    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, recheck_stop,
+                place_tp=True, place_sl=True):
+        if self.config.dry_run:
+            raise ExchangeError("Exchange mutation blocked by DRY_RUN")
+        filters = self.filters(intent.signal.symbol)
+
+        def submit(family, price, submitted_quantity, working_type=None):
+            if Decimal(price) <= 0 or (submitted_quantity is not None and Decimal(submitted_quantity) <= 0):
+                raise ExchangeError("Invalid normalized protection price or quantity before submission")
+            protection = ProtectionIntent(intent, family, f"bfts{uuid4().hex}", price,
+                                          submitted_quantity, working_type)
+            self._submit_protection(protection, register, acknowledge)
+
         if place_tp:
-            acknowledge(self._submit_protection("ordinary", position_side, submission_unknown,
-                                                **args, type="LIMIT", timeInForce="GTC",
-                                                price=filters.price(tp), quantity=filters.quantity(quantity)))
+            submit("ordinary", filters.price(tp), filters.quantity(quantity))
         if not place_sl or (place_tp and recheck_stop() <= 0):
             return
-        # closePosition works in both modes; reduceOnly is forbidden in hedge mode.
-        args.pop("reduceOnly", None)
-        args.update(type="STOP_MARKET", stopPrice=filters.price(sl), workingType=self.config.working_type)
+        trigger = filters.price(sl)
         try:
-            identity = self._submit_protection("algo", position_side, submission_unknown, **args, closePosition=True)
-        except OrderRejected:
-            # Only an explicit incompatible-parameter rejection permits a quantity fallback.
+            submit("algo", trigger, None, self.config.working_type)
+        except OrderRejected as error:
+            if error.code not in _STOP_FALLBACK_CODES:
+                raise
             quantity = recheck_stop()
-            if quantity <= 0:
-                return
-            if position_side == "BOTH":
-                args["reduceOnly"] = True
-            identity = self._submit_protection("algo", position_side, submission_unknown, **args,
-                                               quantity=filters.quantity(quantity))
-        acknowledge(identity)
+            if quantity > 0:
+                submit("algo", trigger, filters.quantity(quantity), self.config.working_type)
 
     def start_stream(self, callback):
         if self.config.dry_run or not self.config.websocket_enabled:

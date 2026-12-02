@@ -6,8 +6,11 @@ import threading
 import time
 from uuid import uuid4
 
-from .exchange import ExchangeError, OrderRejected, TERMINAL_ORDER_STATUSES, stop_loss_covers, take_profit_covers
-from .models import ActiveOrder, EntryIntent, EntryMode, EntryState, Side
+from .exchange import (
+    ExchangeError, OrderRejected, TERMINAL_ORDER_STATUSES, algo_trigger_evidence,
+    protection_observation, remaining_quantity, stop_loss_covers, take_profit_covers,
+)
+from .models import ActiveOrder, EntryIntent, EntryMode, EntryState, ProtectionSubmission, ProtectionSubmissionState, Side
 
 log = logging.getLogger(__name__)
 _ENTRY_LOOKUP_ATTEMPTS = 3
@@ -16,6 +19,8 @@ _ENTRY_RECONCILE_ATTEMPTS = 6
 _ENTRY_RECONCILE_INTERVAL = 5
 _ENTRY_CANCEL_ATTEMPTS = 2
 _ENTRY_CANCEL_INTERVAL = 5
+_PROTECTION_LOOKUP_ATTEMPTS = 3
+_PROTECTION_LOOKUP_INTERVAL = 5
 
 
 class ProtectionState(Enum):
@@ -284,18 +289,16 @@ class TradingService:
                 return False
             if context.entry_state != EntryState.NO_FILL and not (context.terminal_fill_ready and context.filled > 0):
                 return False
-            quantity = self._attributable_quantity(context)
-            if quantity is None or quantity > 0:
+            snapshot = self._ownership_snapshot(context, reconcile=True, flat_only=True)
+            if snapshot is None or snapshot[0] > 0:
                 return False
-            orders = self._owned_open_orders(context)
-            if orders is None:
+            _, orders, states = snapshot
+            if ProtectionState.UNKNOWN in states:
                 return False
             if orders:
                 if not context.cleanup_alerted:
                     self.alert(f"[{symbol}] Flat with outstanding orders; ownership retained for operator review")
                     context.cleanup_alerted = True
-                return False
-            if context.unknown_protection_family is not None or context.unresolved_protection:
                 return False
             with self._lock:
                 del self._active[symbol]
@@ -341,72 +344,176 @@ class TradingService:
         close_side = "SELL" if context.intent.side == "BUY" else "BUY"
         for order in orders:
             identity = order["identity"]
-            if context.protection_identities.get((identity.family, identity.order_id)) != identity:
+            submission = context.protection_submissions.get(identity.client_id)
+            if (submission is None or submission.intent.family != identity.family
+                    or submission.state in (ProtectionSubmissionState.REJECTED, ProtectionSubmissionState.TERMINAL)):
                 self._record_ownership_conflict(context, f"unattributed {identity.family} order {identity.order_id}")
                 return None
+            if submission.observation is None or submission.observation.identity != identity:
+                # A matching pending client ID needs a targeted query before
+                # this row can be attributed or used as protection evidence.
+                submission.state = ProtectionSubmissionState.UNRESOLVED
+                submission.needs_query = True
+                continue
             expected_type = "LIMIT" if identity.family == "ordinary" else "STOP_MARKET"
             if (order["side"] != close_side or order["positionSide"] != context.intent.position_side
                     or order["type"] != expected_type):
+                submission.state = ProtectionSubmissionState.UNRESOLVED
+                submission.needs_query = True
                 self._record_ownership_conflict(context, f"{identity.family} order {identity.order_id} contradicts protection intent")
                 return None
         return orders
 
-    def _ownership_snapshot(self, context):
-        quantity = self._attributable_quantity(context)
-        if quantity is None:
-            return None
-        orders = self._owned_open_orders(context)
-        if orders is None:
-            return None
-        return quantity, orders
+    def _register_protection(self, context, intent):
+        if intent.client_id in context.protection_submissions or intent.client_id == context.intent.client_order_id:
+            raise RuntimeError("Reused protection client identity")
+        submission = ProtectionSubmission(intent)
+        context.protection_submissions[intent.client_id] = submission
+        return submission
 
-    def _record_protection_identity(self, context, identity):
-        key = identity.family, identity.order_id
-        if key in context.protection_identities or (identity.family == "ordinary" and identity.order_id == context.order_id):
+    @staticmethod
+    def _retain_protection_execution(submission, executed):
+        if executed < submission.executed:
+            raise ExchangeError("Protection cumulative execution decreased")
+        submission.executed = executed
+
+    def _observe_protection(self, context, submission, observation):
+        identity = observation.identity
+        known = context.protection_identities.get((identity.family, identity.order_id))
+        if ((known is not None and known != identity)
+                or (identity.family == "ordinary" and identity.order_id == context.order_id)):
             self._record_ownership_conflict(context, f"reused {identity.family} order identity {identity.order_id}")
-            return
-        context.protection_identities[key] = identity
-        context.unresolved_protection.add(identity)
+            raise ExchangeError("Conflicting protection order identity")
+        prior = submission.observation
+        if prior is not None and prior.identity != identity:
+            raise ExchangeError("Contradictory protection order identity")
+        submission.trigger_observed |= observation.triggered
+        # Validated execution evidence survives a contradictory terminal outcome.
+        self._retain_protection_execution(submission, observation.executed)
+        if prior is not None and prior.terminal and prior != observation:
+            raise ExchangeError("Contradictory protection observation")
+        submission.observation = observation
+        submission.needs_query = False
 
-    def _record_unknown_protection_submission(self, context, family):
-        context.unknown_protection_family = family
-        leg = "take-profit" if family == "ordinary" else "stop-loss"
-        self.alert(f"[{context.signal.symbol}] Protection submission outcome unknown ({leg}); reservation retained")
+    def _ownership_snapshot(self, context, *, reconcile=False, flat_only=False):
+        attempted = []
+        queried = set()
+        try:
+            if reconcile:
+                for submission in context.protection_submissions.values():
+                    if (submission.state is not ProtectionSubmissionState.UNRESOLVED
+                            or submission.attempts >= _PROTECTION_LOOKUP_ATTEMPTS
+                            or self.clock() < submission.next_attempt_at):
+                        continue
+                    submission.attempts += 1
+                    submission.needs_query = True
+                    attempted.append(submission)
+                    try:
+                        observation = self.exchange.protection_order(submission.intent)
+                        self._observe_protection(context, submission, observation)
+                    except ExchangeError:
+                        continue
+                    queried.add(submission.intent.client_id)
+            quantity = self._attributable_quantity(context)
+            if quantity is None or (flat_only and quantity > 0 and not attempted):
+                return None
+            try:
+                orders = self._owned_open_orders(context)
+            except ExchangeError:
+                for submission in context.protection_submissions.values():
+                    if submission.state is ProtectionSubmissionState.PRESENT:
+                        submission.state = ProtectionSubmissionState.UNRESOLVED
+                        submission.needs_query = True
+                raise
+            if orders is not None:
+                states = self._protection_coverage(context, quantity, orders, queried)
+                return quantity, orders, states
+        finally:
+            for submission in attempted:
+                if submission.state is not ProtectionSubmissionState.UNRESOLVED:
+                    continue
+                submission.next_attempt_at = self.clock() + _PROTECTION_LOOKUP_INTERVAL
+                if submission.attempts == _PROTECTION_LOOKUP_ATTEMPTS:
+                    identity = submission.observation.identity if submission.observation is not None else None
+                    self.alert(f"[{context.signal.symbol}] Protection {submission.intent.family} "
+                               f"{submission.intent.client_id} exchange ID={identity.order_id if identity else 'unknown'} "
+                               "still unresolved; automatic protection reconciliation exhausted, "
+                               "operator reconciliation required")
 
-    def _protection_coverage(self, context, snapshot, tp, sl):
-        quantity, orders = snapshot
-        position_side = context.intent.position_side
-        states = []
-        for family in ("ordinary", "algo"):
-            candidates = [order for order in orders if order["identity"].family == family]
-            if len(candidates) > 1 or context.unknown_protection_family == family:
-                states.append(ProtectionState.UNKNOWN)
-                continue
-            state = ProtectionState.ABSENT
-            if candidates:
-                order = candidates[0]
-                identity = order["identity"]
+    def _visible_protection(self, submission, order, quantity):
+        intent = submission.intent
+        observation = submission.observation
+        if observation is None or order["identity"] != observation.identity:
+            return ProtectionState.UNKNOWN
+        try:
+            if intent.family == "algo":
+                submission.trigger_observed |= algo_trigger_evidence(order)
+            reconciling = submission.attempts > 0 or observation.terminal or submission.needs_query
+            visible = None
+            if reconciling or intent.family == "ordinary":
                 try:
-                    if family == "ordinary":
-                        covers = take_profit_covers(order, tp, quantity, position_side)
-                    else:
-                        covers = stop_loss_covers(order, sl, quantity, position_side, self.config.working_type)
+                    visible = protection_observation(order, intent, "Protection open order")
                 except ExchangeError:
-                    context.unresolved_protection.add(identity)
-                else:
-                    context.unresolved_protection.discard(identity)
-                    state = ProtectionState.VERIFIED if covers else ProtectionState.INADEQUATE
-            if any(identity.family == family for identity in context.unresolved_protection):
+                    if reconciling:
+                        raise
+            if intent.family == "ordinary":
+                if visible is not None:
+                    self._retain_protection_execution(submission, visible.executed)
+                covers = take_profit_covers(order, Decimal(intent.price), quantity, intent.entry.position_side)
+                if visible is None:
+                    # A well-formed owned order can be inadequate without
+                    # supplying execution evidence for the original intent.
+                    if Decimal(order["executedQty"]) < submission.executed:
+                        return ProtectionState.UNKNOWN
+                    covers = False
+            else:
+                covers = stop_loss_covers(order, Decimal(intent.price), quantity,
+                                          intent.entry.position_side, intent.working_type)
+        except ExchangeError:
+            return ProtectionState.UNKNOWN
+        # Keep validated cumulative execution even if this row cannot confirm coverage.
+        if observation.terminal or submission.trigger_observed or submission.needs_query:
+            return ProtectionState.UNKNOWN
+        submission.state = ProtectionSubmissionState.PRESENT
+        submission.attempts = 0
+        submission.next_attempt_at = 0
+        return ProtectionState.VERIFIED if covers else ProtectionState.INADEQUATE
+
+    def _protection_coverage(self, context, quantity, orders, queried):
+        by_client = {order["identity"].client_id: order for order in orders}
+        states = {"ordinary": ProtectionState.ABSENT, "algo": ProtectionState.ABSENT}
+        for client_id, submission in context.protection_submissions.items():
+            if submission.state in (ProtectionSubmissionState.REJECTED, ProtectionSubmissionState.TERMINAL):
+                continue
+            intent = submission.intent
+            order = by_client.get(client_id)
+            observation = submission.observation
+            if (submission.attempts == _PROTECTION_LOOKUP_ATTEMPTS and client_id not in queried):
                 state = ProtectionState.UNKNOWN
-            states.append(state)
-        return tuple(states)
+            elif order is not None:
+                state = self._visible_protection(submission, order, quantity)
+            elif (client_id in queried and observation.terminal and not submission.trigger_observed
+                  and (intent.family == "algo"
+                       or quantity <= remaining_quantity(Decimal(intent.quantity), observation.executed))):
+                submission.state = ProtectionSubmissionState.TERMINAL
+                continue
+            else:
+                state = ProtectionState.UNKNOWN
+
+            if state is ProtectionState.UNKNOWN:
+                submission.state = ProtectionSubmissionState.UNRESOLVED
+                submission.needs_query = True
+            if states[intent.family] is not ProtectionState.ABSENT:
+                state = ProtectionState.UNKNOWN
+            states[intent.family] = state
+        return states["ordinary"], states["algo"]
 
     def _report_protection(self, context, states):
         tp_state, sl_state = states
         self.alert(f"[{context.signal.symbol}] Protection not confirmed "
                    f"(take-profit={tp_state.value}, stop-loss={sl_state.value})")
 
-    def ensure_protection(self, context):
+    def ensure_protection(self, context, *, reconcile=False):
         if self.config.dry_run:
             return False
         signal = context.signal
@@ -416,43 +523,48 @@ class TradingService:
                     return False
             if context.intent is None or not context.terminal_fill_ready:
                 return False
-            snapshot = self._ownership_snapshot(context)
+            snapshot = self._ownership_snapshot(context, reconcile=reconcile)
             if snapshot is None:
                 return False
             quantity = snapshot[0]
             if quantity <= 0:
                 return False
             tp, sl = protection_prices(context.average, signal.side, self.config.tpsl_pct)
-            filters = self.exchange.filters(signal.symbol)
-            expected_tp, expected_sl = Decimal(filters.price(tp)), Decimal(filters.price(sl))
-
-            def coverage(current):
-                return self._protection_coverage(context, current, expected_tp, expected_sl)
-
             def recheck_stop():
                 current = self._ownership_snapshot(context)
                 if current is None or current[0] <= 0:
                     return Decimal(0)
-                states = coverage(current)
+                states = current[2]
                 if ProtectionState.UNKNOWN in states or states[1] is not ProtectionState.ABSENT:
                     return Decimal(0)
                 return current[0]
 
-            states = coverage(snapshot)
+            states = snapshot[2]
             if ProtectionState.UNKNOWN not in states and ProtectionState.ABSENT in states:
-                self.exchange.protect(
-                    context.intent, quantity, tp, sl,
-                    place_tp=states[0] is ProtectionState.ABSENT, place_sl=states[1] is ProtectionState.ABSENT,
-                    acknowledge=lambda identity: self._record_protection_identity(context, identity),
-                    recheck_stop=recheck_stop,
-                    submission_unknown=lambda family: self._record_unknown_protection_submission(context, family),
-                )
+                try:
+                    self.exchange.protect(
+                        context.intent, quantity, tp, sl,
+                        place_tp=states[0] is ProtectionState.ABSENT, place_sl=states[1] is ProtectionState.ABSENT,
+                        register=lambda intent: self._register_protection(context, intent),
+                        acknowledge=lambda submission, observation: self._observe_protection(context, submission, observation),
+                        recheck_stop=recheck_stop,
+                    )
+                finally:
+                    for submission in context.protection_submissions.values():
+                        if (submission.state is ProtectionSubmissionState.UNRESOLVED
+                                and submission.observation is None and not submission.needs_query):
+                            submission.needs_query = True
+                            intent = submission.intent
+                            self.alert(f"[{signal.symbol}] Protection submission outcome unknown "
+                                       f"({intent.family} {intent.client_id}); reservation retained")
                 snapshot = self._ownership_snapshot(context)
                 if snapshot is None or snapshot[0] <= 0:
                     return False
-                states = coverage(snapshot)
+                states = snapshot[2]
             if states != (ProtectionState.VERIFIED, ProtectionState.VERIFIED):
-                self._report_protection(context, states)
+                if not any(s.state is ProtectionSubmissionState.UNRESOLVED and s.attempts == _PROTECTION_LOOKUP_ATTEMPTS
+                           for s in context.protection_submissions.values()):
+                    self._report_protection(context, states)
                 return False
             return True
 
@@ -479,7 +591,7 @@ class TradingService:
                         if context.filled == 0:
                             self._monitor_pending_entry(context)
                         elif self.clock() < context.protection_until:
-                            self.ensure_protection(context)
+                            self.ensure_protection(context, reconcile=True)
                 except ExchangeError:
                     self.alert(f"[{symbol}] Monitor state unknown. Cleanup deferred")
                     continue

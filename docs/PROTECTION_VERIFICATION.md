@@ -1,6 +1,6 @@
 # Protection order verification
 
-The service verifies take-profit and stop-loss coverage independently against the latest attributable exposure for the reserved symbol. Initial attachment, monitor checks, and post-placement reads use the same checks. Each order must match its acknowledged exchange ID and client ID, order family, symbol, closing direction, and position side. A matching acknowledgement records ownership evidence. Coverage requires a subsequent open-order snapshot. [Issue #17](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/17) · [Entry admission and position ownership](ENTRY_OWNERSHIP.md)
+The service verifies take-profit and stop-loss coverage independently against the latest attributable exposure for the reserved symbol. Initial attachment, monitor checks, and post-placement reads use the same checks. Each order must match its recorded exchange ID and client ID, order family, symbol, closing direction, and position side. A validated acknowledgement or targeted query records ownership evidence. Coverage requires fresh position and open-order snapshots. [Issue #17](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/17) · [Issue #19](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/19) · [Entry admission and position ownership](ENTRY_OWNERSHIP.md)
 
 ## Ordinary take-profit
 
@@ -23,10 +23,31 @@ Stop-loss uses a conditional algo `STOP_MARKET` with `algoStatus: NEW`. Its `tri
 | Outcome | Evidence and action |
 | --- | --- |
 | Verified | The acknowledged order meets the leg's contract and covers current attributable exposure. Both legs must verify before overall coverage is confirmed. |
-| Absent | A trustworthy snapshot shows no order for the leg and no unresolved outcome for that leg. The existing placement path may submit the missing leg. |
+| Absent | Trustworthy snapshots show no order for the leg, and any prior submission for that leg has a resolved outcome. The existing placement path may submit the missing leg while the repair window is open. |
 | Inadequate | The owned order is visible but has incompatible coverage or settings. The service reports the leg and leaves that order in place. |
 | Unknown | Evidence is unavailable, invalid, contradictory, transitional, or unresolved. The service defers protection writes and retains the symbol reservation when reconciliation remains unresolved. |
 
-The service rechecks both legs after placement and uses a fresh snapshot before proceeding from a take-profit write to a stop write or to the quantity fallback. Unresolved observations remain recorded when a newly acknowledged order has yet to appear, or an owned row leaves the outcome unknown and later disappears. An ambiguous submission with no usable acknowledgement is recorded in memory and blocks further protection writes and release. Empty open-order snapshots alone cannot resolve it.
+The service rechecks both legs after placement and uses fresh snapshots before proceeding from a take-profit write to a stop write or to the quantity fallback. Unresolved protection continues to block further protection writes and symbol release.
 
-The position and order reads are separate observations. Orders can fill, trigger, disappear, or be affected by external activity between reads. Verification establishes coverage only from the available snapshot and offers no guarantee about future execution, liquidity, or fill price. Stable protection submission IDs, ambiguous write reconciliation, monitoring lifetime changes, ownership-scoped cleanup, and restart recovery remain deferred.
+## Submission identity and reconciliation
+
+Before each protection write, the service records an immutable intent within the reserved entry lifecycle. The intent includes the symbol, order family and type, closing direction, position side, normalized price, fixed quantity where applicable, closing flags, and stop trigger settings. Each submission receives a new `bfts`-prefixed UUID, including quantity fallbacks and replacements.
+
+| Protection leg | Submission | Targeted read |
+| --- | --- | --- |
+| Ordinary TP | `POST /fapi/v1/order` with `newClientOrderId` | `GET /fapi/v1/order` with `symbol` and `origClientOrderId` |
+| Conditional SL | `POST /fapi/v1/algoOrder` with `clientAlgoId` and `triggerPrice` | `GET /fapi/v1/algoOrder` with `clientAlgoId`, validating the returned symbol |
+
+The pinned SDK routes `STOP_MARKET` through the algo submission endpoint and retains the application-supplied `clientAlgoId`. The adapter uses the SDK's dedicated algo query method. Exchange IDs and client IDs are scoped to the lifecycle and order family. [New Order](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order) · [Query Order](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Query-Order) · [New Algo Order](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order) · [Query Algo Order](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Query-Algo-Order)
+
+- Local preparation and the dry-run guard precede submission. An HTTP 400 response with an allowlisted rejection code resolves that write. The existing compatible parameter rejections allow a close-position stop to fall back to a quantity stop after fresh safety checks.
+- Acknowledgements and targeted queries must match the original intent and client identity, plus the exchange ID once known. Transport failures, duplicate-ID errors, unrecognized errors, and malformed or contradictory responses retain uncertainty. Each mutation is attempted once. Client IDs support recovery and carry no permanent idempotency guarantee.
+- The monitor looks up unresolved identities before attributing matching open-order rows. A recovered identity can verify coverage only after a fresh position read and a corroborating open-order snapshot pass the existing order and coverage checks. Empty listings and order-not-found responses leave the submission unresolved.
+- Replacement of a previously submitted order requires an intent-matching terminal query, no open row for that identity, and fresh ownership and exposure checks. For ordinary TP, attributable exposure cannot exceed the submitted quantity left after execution. For algo SL, cancellation or expiry must explicitly show no trigger or spawned-order evidence. Triggered, transitional, or trigger-rejected algo orders remain unresolved. The algo's `actualOrderId` does not confer ownership of the ordinary order. Existing inadequate orders remain in place.
+- Each unresolved submission episode allows up to three targeted reconciliation cycles. An unsuccessful cycle starts a five-second cooldown at completion. Bounded read retries remain inside each cycle. Websocket wakeups and repeated monitor or cleanup passes use the same budget. Read-only reconciliation continues after the ten-minute repair window, including during flat cleanup.
+
+After exhaustion, the service alerts once with the symbol, family, client ID, and exchange ID when known. It retains the intent and reservation for operator reconciliation. Inspect the relevant account and environment, the position, and both order families before resuming activity on that symbol. Process restart discards the intent, observations, and retry budget. Triggered-order reconciliation, ownership-scoped cancellation, and persistent recovery remain separate work.
+
+For ordinary take-profit, the service retains the highest validated cumulative execution across acknowledgements, targeted queries, and open-order snapshots that match the order identity and original intent. An observation can increase that amount while leaving a contradictory terminal outcome unresolved. Later observations reporting less execution cannot resolve the submission.
+
+Position and order reads are separate observations. Orders can fill, trigger, disappear, or be affected by external activity between reads. Verification establishes coverage from the available snapshots and offers no guarantee about future execution, liquidity, or fill price.

@@ -40,7 +40,9 @@ def test_confirmed_flat_cleanup():
     exchange.snapshot = Position(D(0), D(0))
     assert not service.cleanup_if_flat(signal.symbol)
     assert signal.symbol in service._active
-    exchange.orders.clear()
+    for order in list(exchange.orders):
+        exchange.retire_protection(order)
+    assert not service.cleanup_if_flat(signal.symbol)
     assert service.cleanup_if_flat(signal.symbol)
     assert not service._active and not exchange.cancellations
 
@@ -68,8 +70,10 @@ def test_unknown_state_never_recreates_protection(failure):
 def test_missing_sl_does_not_duplicate_tp():
     service, exchange, signal = setup()
     context = service.execute(signal)
-    exchange.orders = [order for order in exchange.orders if order["type"] == "LIMIT"]
+    stop = next(order for order in exchange.orders if order["type"] == "STOP_MARKET")
+    exchange.retire_protection(stop)
     service.ensure_protection(context)
+    assert service.ensure_protection(context, reconcile=True)
     assert exchange.protections[1][3:] == (False, True)
 
 

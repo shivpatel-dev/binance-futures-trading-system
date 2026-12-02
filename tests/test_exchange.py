@@ -12,7 +12,7 @@ from binance.exceptions import BinanceAPIException
 from binance.client import Client
 from binance_bot.config import Config
 from binance_bot.exchange import BinanceExchange, ExchangeError
-from binance_bot.models import ActiveOrder, EntryIntent
+from binance_bot.models import ActiveOrder, EntryIntent, ProtectionSubmission
 from binance_bot.signal_parser import parse_signal
 from binance_bot.trading import TradingService
 from .fakes import protection_response
@@ -82,10 +82,10 @@ def owned_order_snapshot(status, executed_qty, **fields):
                           type="MARKET", **fields)
 
 
-def submit_protection(exchange, *, dual=False, acknowledge=lambda identity: None):
+def submit_protection(exchange, *, dual=False, acknowledge=lambda identity: None, register=ProtectionSubmission):
     intent = EntryIntent(parse_signal("long BTCUSDT entry CMP"), "test-entry", "1.000", "LONG" if dual else "BOTH")
-    exchange.protect(intent, D(1), D(101), D(99), acknowledge=acknowledge, recheck_stop=lambda: D(1),
-                     submission_unknown=lambda family: None)
+    exchange.protect(intent, D(1), D(101), D(99), register=register,
+                     acknowledge=lambda submission, result: acknowledge(result.identity), recheck_stop=lambda: D(1))
 
 
 @pytest.mark.parametrize("dual", [False, True], ids=["one-way", "hedge"])
@@ -266,7 +266,7 @@ def test_valid_terminal_fill_reconciles_with_protection(partial):
     client.futures_position_information.return_value[0]["positionAmt"] = "3" if partial else "5"
 
     def create(**args):
-        response = protection_response(args, 2, "tp" if args["type"] == "LIMIT" else "sl")
+        response = protection_response(args, 2)
         endpoint = client.futures_get_open_orders if args["type"] == "LIMIT" else client.futures_get_open_algo_orders
         endpoint.return_value.append(response)
         return response
@@ -367,7 +367,7 @@ def test_dry_run_adapter_blocks_all_writes():
 @pytest.mark.parametrize("dual", [False, True])
 def test_protection_parameters(dual):
     exchange, client = adapter(dual=dual)
-    client.futures_create_order.side_effect = lambda **args: protection_response(args, 1, "same-client-id")
+    client.futures_create_order.side_effect = lambda **args: protection_response(args, 1)
     acknowledgements = []
     submit_protection(exchange, dual=dual, acknowledge=acknowledgements.append)
     tp, sl = [call.kwargs for call in client.futures_create_order.call_args_list]
@@ -376,7 +376,8 @@ def test_protection_parameters(dual):
     assert ("reduceOnly" in tp) is not dual
     assert (tp.get("positionSide") == "LONG") is dual
     assert [(identity.family, identity.order_id, identity.client_id) for identity in acknowledgements] == [
-        ("ordinary", 1, "same-client-id"), ("algo", 1, "same-client-id")]
+        ("ordinary", 1, tp["newClientOrderId"]), ("algo", 1, sl["clientAlgoId"])]
+    assert tp["newClientOrderId"] != sl["clientAlgoId"]
     client.futures_get_position_mode.assert_not_called()
 
 
@@ -422,7 +423,7 @@ def test_explicit_stop_rejection_allows_quantity_fallback():
     def create(**args):
         if args.get("closePosition"):
             raise rejection
-        return protection_response(args, 1, "synthetic-protection")
+        return protection_response(args, 1)
 
     client.futures_create_order.side_effect = create
     submit_protection(exchange)
@@ -436,7 +437,7 @@ def test_ambiguous_stop_failure_never_uses_fallback():
     def create(**args):
         if args["type"] == "STOP_MARKET":
             raise Timeout()
-        return protection_response(args, 1, "tp")
+        return protection_response(args, 1)
 
     client.futures_create_order.side_effect = create
     with pytest.raises(ExchangeError):
@@ -496,7 +497,7 @@ def test_invalid_entry_acknowledgement_is_ambiguous_and_never_replayed(response)
 def test_invalid_stop_acknowledgement_is_ambiguous_and_never_uses_fallback(response):
     exchange, client = adapter()
     client.futures_create_order.side_effect = (
-        lambda **args: protection_response(args, 1, "tp") if args["type"] == "LIMIT" else response
+        lambda **args: protection_response(args, 1) if args["type"] == "LIMIT" else response
     )
     with pytest.raises(ExchangeError) as caught:
         submit_protection(exchange)
@@ -638,9 +639,49 @@ def test_installed_sdk_routes_conditional_orders_and_v2_without_network():
             args, kwargs = client._request.call_args
             assert args[1].endswith("/fapi/v1/order")
             assert kwargs["data"] == {"symbol": "BTCUSDT", "origClientOrderId": "test-entry"}
-            client.futures_create_order(symbol="BTCUSDT", type="STOP_MARKET", stopPrice="99", closePosition=True)
-            args, kwargs = client._request.call_args
-            assert "/algoOrder" in args[1] and kwargs["data"]["triggerPrice"] == "99"
+
+            exchange, _ = adapter()
+            exchange.metadata()
+            exchange.client = client
+            registered, rows = {}, {}
+
+            def register(intent):
+                registered[intent.client_id] = ProtectionSubmission(intent)
+                return registered[intent.client_id]
+
+            def request(method, uri, signed, force_params, *, data, **kwargs):
+                assert signed
+                if method == "post":
+                    if data["type"] == "LIMIT":
+                        assert uri.endswith("/fapi/v1/order")
+                        assert "clientAlgoId" not in data
+                        client_id = data["newClientOrderId"]
+                    else:
+                        assert uri.endswith("/fapi/v1/algoOrder")
+                        assert data["algoType"] == "CONDITIONAL" and data["triggerPrice"] == "99.00"
+                        assert "newClientOrderId" not in data and "stopPrice" not in data
+                        client_id = data["clientAlgoId"]
+                    assert registered[client_id].intent.price == data.get("price", data.get("triggerPrice"))
+                    rows[client_id] = protection_response(data, 4)
+                    return rows[client_id]
+                assert method == "get"
+                if uri.endswith("/fapi/v1/order"):
+                    client_id = data["origClientOrderId"]
+                    assert data == {"symbol": "BTCUSDT", "origClientOrderId": client_id}
+                else:
+                    assert uri.endswith("/fapi/v1/algoOrder")
+                    client_id = data["clientAlgoId"]
+                    assert data == {"clientAlgoId": client_id}
+                return rows[client_id]
+
+            client._request = Mock(side_effect=request)
+            submit_protection(exchange, register=register)
+            assert len(registered) == 2
+            for submission in registered.values():
+                identity = exchange.protection_order(submission.intent).identity
+                assert identity.client_id == submission.intent.client_id
+                assert identity.family == submission.intent.family
+            assert client._request.call_count == 4
         finally:
             client.close_connection()
     asyncio.run(scenario())
