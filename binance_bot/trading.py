@@ -1,6 +1,5 @@
 """Trading decisions and lifecycle, independent of Binance and Telegram clients."""
 from decimal import Decimal
-from enum import Enum
 import logging
 import threading
 import time
@@ -11,8 +10,8 @@ from .exchange import (
     protection_observation, remaining_quantity, stop_loss_covers, take_profit_covers,
 )
 from .models import (
-    ActiveOrder, EntryIntent, EntryMode, EntryState, ProtectionPlacementOutcome, ProtectionSubmission,
-    ProtectionSubmissionState, Side,
+    ActiveOrder, EntryIntent, EntryMode, EntryState, ProtectionMonitoringState, ProtectionPlacementOutcome,
+    ProtectionState, ProtectionSubmission, ProtectionSubmissionState, Side,
 )
 
 log = logging.getLogger(__name__)
@@ -24,13 +23,8 @@ _ENTRY_CANCEL_ATTEMPTS = 2
 _ENTRY_CANCEL_INTERVAL = 5
 _PROTECTION_LOOKUP_ATTEMPTS = 3
 _PROTECTION_LOOKUP_INTERVAL = 5
-
-
-class ProtectionState(Enum):
-    VERIFIED = "verified"
-    ABSENT = "absent"
-    INADEQUATE = "inadequate"
-    UNKNOWN = "unknown"
+_PROTECTION_REPAIR_SECONDS = 600
+_UNKNOWN_PROTECTION = (ProtectionState.UNKNOWN, ProtectionState.UNKNOWN)
 
 
 def protection_prices(average: Decimal, side: Side, percent: Decimal):
@@ -150,7 +144,7 @@ class TradingService:
                         self._try_cleanup(signal.symbol)
                     return context
             except ExchangeError:
-                self.alert(f"[{signal.symbol}] Fill/protection query unavailable; retaining order context")
+                self.alert(f"[{signal.symbol}] Entry query unavailable; retaining order context")
             self.wait(1)
         # The runtime monitor retains unresolved orders rather than losing a late fill.
         self.alert(f"[{signal.symbol}] Entry confirmation pending; monitor will reconcile")
@@ -187,8 +181,6 @@ class TradingService:
                 return True
             if context.entry_state != EntryState.CONFIRMED:
                 return False
-            if context.terminal_fill_ready:
-                return self._attach_entry_protection(context)
             return self._reconcile_queried_entry(context, self._read_entry(context))
 
     def _observe_entry(self, context, order):
@@ -251,22 +243,16 @@ class TradingService:
         if not average.is_finite() or average <= 0:
             raise ExchangeError("Filled average is unavailable; refusing mark-price substitution")
         context.average = average
-        context.terminal_fill_ready = True
-        return self._attach_entry_protection(context)
-
-    def _attach_entry_protection(self, context):
-        quantity = context.observed_quantity
-        # Query before any attachment, including after an ambiguous prior write.
-        self.ensure_protection(context)
-        context.filled = quantity
-        context.protection_until = self.clock() + 600
-        self.alert(f"[{context.signal.symbol}] Filled qty={quantity} average={context.average}")
+        context.filled = context.observed_quantity
+        context.protection_until = self.clock() + _PROTECTION_REPAIR_SECONDS
+        self.alert(f"[{context.signal.symbol}] Filled qty={context.filled} average={context.average}")
+        try:
+            self.ensure_protection(context)
+        except ExchangeError:
+            self.alert(f"[{context.signal.symbol}] Initial protection unavailable; confirmed fill retained")
         return True
 
     def _monitor_pending_entry(self, context):
-        if context.terminal_fill_ready:
-            self.reconcile(context)
-            return
         if context.reconcile_attempts >= _ENTRY_RECONCILE_ATTEMPTS or self.clock() < context.next_reconcile_at:
             return
         context.reconcile_attempts += 1
@@ -290,9 +276,13 @@ class TradingService:
                 context = self._active.get(symbol)
             if context is None or context.intent is None:
                 return False
-            if context.entry_state != EntryState.NO_FILL and not (context.terminal_fill_ready and context.filled > 0):
+            if context.entry_state != EntryState.NO_FILL and not context.terminal_fill_ready:
                 return False
-            snapshot = self._ownership_snapshot(context, reconcile=True, flat_only=True)
+            self._expire_protection_monitoring(context)
+            try:
+                snapshot = self._ownership_snapshot(context, reconcile=True, flat_only=True)
+            finally:
+                self._expire_protection_monitoring(context)
             if snapshot is None or snapshot[0] > 0:
                 return False
             _, orders, states = snapshot
@@ -401,6 +391,8 @@ class TradingService:
     def _ownership_snapshot(self, context, *, reconcile=False, flat_only=False):
         attempted = []
         queried = set()
+        prior_quantity = context.remaining_exposure
+        coverage = _UNKNOWN_PROTECTION
         try:
             if reconcile:
                 for submission in context.protection_submissions.values():
@@ -418,7 +410,13 @@ class TradingService:
                         continue
                     queried.add(submission.intent.client_id)
             quantity = self._attributable_quantity(context)
-            if quantity is None or (flat_only and quantity > 0 and not attempted):
+            if quantity is None:
+                return None
+            if flat_only and quantity > 0 and not attempted:
+                # Cleanup only read the position. An unchanged quantity does
+                # not supply a new coverage observation.
+                if quantity == prior_quantity:
+                    coverage = context.latest_protection_coverage
                 return None
             try:
                 orders = self._owned_open_orders(context)
@@ -430,8 +428,15 @@ class TradingService:
                 raise
             if orders is not None:
                 states = self._protection_coverage(context, quantity, orders, queried)
+                tp_state, sl_state = states
+                coverage = states if quantity > 0 else (
+                    ProtectionState.UNKNOWN if tp_state is ProtectionState.VERIFIED else tp_state,
+                    ProtectionState.UNKNOWN if sl_state is ProtectionState.VERIFIED else sl_state,
+                )
                 return quantity, orders, states
         finally:
+            if context.terminal_fill_ready:
+                context.latest_protection_coverage = coverage
             for submission in attempted:
                 if submission.state is not ProtectionSubmissionState.UNRESOLVED:
                     continue
@@ -516,6 +521,31 @@ class TradingService:
         self.alert(f"[{context.signal.symbol}] Protection not confirmed "
                    f"(take-profit={tp_state.value}, stop-loss={sl_state.value})")
 
+    def _protection_repair_open(self, context):
+        return context.protection_expiry is None and self.clock() < context.protection_until
+
+    def _expire_protection_monitoring(self, context):
+        if (not context.terminal_fill_ready or context.protection_expiry is not None
+                or self._protection_repair_open(context)):
+            return
+        if context.protection_monitoring is ProtectionMonitoringState.VERIFIED:
+            context.protection_expiry = ProtectionMonitoringState.EXPIRED_VERIFIED
+            return
+        context.protection_expiry = ProtectionMonitoringState.OPERATOR_HANDOFF
+        tp_state, sl_state = context.latest_protection_coverage or _UNKNOWN_PROTECTION
+        unresolved = []
+        for submission in context.protection_submissions.values():
+            if submission.state is ProtectionSubmissionState.UNRESOLVED:
+                identity = submission.observation.identity if submission.observation is not None else None
+                unresolved.append(f"{submission.intent.family} {submission.intent.client_id} "
+                                  f"exchange ID={identity.order_id if identity else 'unknown'}")
+        exposure = context.remaining_exposure if context.remaining_exposure is not None else "unknown"
+        self.alert(f"[{context.signal.symbol}] Unresolved protection monitoring expired for entry "
+                   f"{context.intent.client_order_id} orderId={context.order_id}, confirmed qty={context.filled}; "
+                   f"last known attributable exposure={exposure}, take-profit={tp_state.value}, "
+                   f"stop-loss={sl_state.value}; unresolved submissions={', '.join(unresolved) or 'none'}; "
+                   "600-second automatic repair window ended, operator reconciliation required")
+
     def ensure_protection(self, context, *, reconcile=False):
         if self.config.dry_run:
             return False
@@ -526,66 +556,77 @@ class TradingService:
                     return False
             if context.intent is None or not context.terminal_fill_ready:
                 return False
-            snapshot = self._ownership_snapshot(context, reconcile=reconcile)
-            if snapshot is None:
+            self._expire_protection_monitoring(context)
+            if context.protection_expiry is not None:
                 return False
-            quantity = snapshot[0]
-            if quantity <= 0:
-                return False
+            try:
+                return self._check_protection(context, reconcile=reconcile)
+            finally:
+                self._expire_protection_monitoring(context)
+
+    def _check_protection(self, context, *, reconcile):
+        signal = context.signal
+        snapshot = self._ownership_snapshot(context, reconcile=reconcile)
+        if snapshot is None or snapshot[0] <= 0:
+            return False
+        quantity, _, states = snapshot
+
+        def recheck_stop():
+            if not self._protection_repair_open(context):
+                return Decimal(0)
+            try:
+                current = self._ownership_snapshot(context)
+            except ExchangeError:
+                self.alert(f"[{signal.symbol}] Stop-loss eligibility recheck unavailable")
+                return Decimal(0)
+            if current is None or current[0] <= 0:
+                return Decimal(0)
+            states = current[2]
+            if ProtectionState.UNKNOWN in states or states[1] is not ProtectionState.ABSENT:
+                return Decimal(0)
+            return current[0]
+
+        if (ProtectionState.UNKNOWN not in states and ProtectionState.ABSENT in states
+                and self._protection_repair_open(context)):
             tp, sl = protection_prices(context.average, signal.side, self.config.tpsl_pct)
-
-            def recheck_stop():
-                try:
-                    current = self._ownership_snapshot(context)
-                except ExchangeError:
-                    self.alert(f"[{signal.symbol}] Stop-loss eligibility recheck unavailable")
-                    return Decimal(0)
-                if current is None or current[0] <= 0:
-                    return Decimal(0)
-                states = current[2]
-                if ProtectionState.UNKNOWN in states or states[1] is not ProtectionState.ABSENT:
-                    return Decimal(0)
-                return current[0]
-
-            states = snapshot[2]
-            if ProtectionState.UNKNOWN not in states and ProtectionState.ABSENT in states:
-                outcomes = dict.fromkeys(("ordinary", "algo"), ProtectionPlacementOutcome.NOT_ATTEMPTED)
-                try:
-                    self.exchange.protect(
-                        context.intent, quantity, tp, sl,
-                        place_tp=states[0] is ProtectionState.ABSENT, place_sl=states[1] is ProtectionState.ABSENT,
-                        register=lambda intent: self._register_protection(context, intent),
-                        acknowledge=lambda submission, observation: self._observe_protection(context, submission, observation),
-                        record_outcome=outcomes.__setitem__,
-                        recheck_stop=recheck_stop,
-                    )
-                except ExchangeError:
-                    if ProtectionPlacementOutcome.AMBIGUOUS not in outcomes.values():
-                        raise
-                finally:
-                    log.info("[%s] Protection placement (take-profit=%s, stop-loss=%s)", signal.symbol,
-                             outcomes["ordinary"].value, outcomes["algo"].value)
-                    for submission in context.protection_submissions.values():
-                        if (submission.state is ProtectionSubmissionState.UNRESOLVED
-                                and submission.observation is None and not submission.needs_query):
-                            submission.needs_query = True
-                            intent = submission.intent
-                            self.alert(f"[{signal.symbol}] Protection submission outcome unknown "
-                                       f"({intent.family} {intent.client_id}); reservation retained")
-                try:
-                    snapshot = self._ownership_snapshot(context)
-                except ExchangeError:
-                    self._report_protection(context, (ProtectionState.UNKNOWN, ProtectionState.UNKNOWN))
-                    return False
-                if snapshot is None or snapshot[0] <= 0:
-                    return False
-                states = snapshot[2]
-            if states != (ProtectionState.VERIFIED, ProtectionState.VERIFIED):
-                if not any(s.state is ProtectionSubmissionState.UNRESOLVED and s.attempts == _PROTECTION_LOOKUP_ATTEMPTS
-                           for s in context.protection_submissions.values()):
-                    self._report_protection(context, states)
+            outcomes = dict.fromkeys(("ordinary", "algo"), ProtectionPlacementOutcome.NOT_ATTEMPTED)
+            try:
+                self.exchange.protect(
+                    context.intent, quantity, tp, sl,
+                    place_tp=states[0] is ProtectionState.ABSENT, place_sl=states[1] is ProtectionState.ABSENT,
+                    register=lambda intent: self._register_protection(context, intent),
+                    acknowledge=lambda submission, observation: self._observe_protection(context, submission, observation),
+                    record_outcome=outcomes.__setitem__,
+                    recheck_stop=recheck_stop,
+                    can_submit=lambda: self._protection_repair_open(context),
+                )
+            except ExchangeError:
+                if ProtectionPlacementOutcome.AMBIGUOUS not in outcomes.values():
+                    raise
+            finally:
+                log.info("[%s] Protection placement (take-profit=%s, stop-loss=%s)", signal.symbol,
+                         outcomes["ordinary"].value, outcomes["algo"].value)
+                for submission in context.protection_submissions.values():
+                    if (submission.state is ProtectionSubmissionState.UNRESOLVED
+                            and submission.observation is None and not submission.needs_query):
+                        submission.needs_query = True
+                        intent = submission.intent
+                        self.alert(f"[{signal.symbol}] Protection submission outcome unknown "
+                                   f"({intent.family} {intent.client_id}); reservation retained")
+            try:
+                snapshot = self._ownership_snapshot(context)
+            except ExchangeError:
+                self._report_protection(context, _UNKNOWN_PROTECTION)
                 return False
-            return True
+            if snapshot is None or snapshot[0] <= 0:
+                return False
+            states = snapshot[2]
+        if states != (ProtectionState.VERIFIED, ProtectionState.VERIFIED):
+            if not any(s.state is ProtectionSubmissionState.UNRESOLVED and s.attempts == _PROTECTION_LOOKUP_ATTEMPTS
+                       for s in context.protection_submissions.values()):
+                self._report_protection(context, states)
+            return False
+        return True
 
     def on_user_update(self, message):
         # Websocket is a wakeup hint, never a second order-writing path.
@@ -609,7 +650,7 @@ class TradingService:
                     elif context.entry_state == EntryState.CONFIRMED:
                         if context.filled == 0:
                             self._monitor_pending_entry(context)
-                        elif self.clock() < context.protection_until:
+                        else:
                             self.ensure_protection(context, reconcile=True)
                 except ExchangeError:
                     self.alert(f"[{symbol}] Monitor state unknown. Cleanup deferred")

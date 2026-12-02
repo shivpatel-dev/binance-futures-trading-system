@@ -65,7 +65,7 @@ def tracked_order(exchange, *, filled="0", owned=False):
     side = "LONG" if exchange.client.futures_get_position_mode.return_value["dualSidePosition"] else "BOTH"
     intent = EntryIntent(signal, "test-entry", "5", side) if owned or D(filled) else None
     context = ActiveOrder(signal, 1, filled=D(filled), average=D("100"), protection_until=600, intent=intent,
-                          observed_quantity=D(filled), terminal_fill_ready=D(filled) > 0)
+                          observed_quantity=D(filled))
     service._active[signal.symbol] = context
     return service, context, alerts
 
@@ -87,7 +87,7 @@ def submit_protection(exchange, *, dual=False, acknowledge=lambda identity: None
     intent = EntryIntent(parse_signal("long BTCUSDT entry CMP"), "test-entry", "1.000", "LONG" if dual else "BOTH")
     exchange.protect(intent, D(1), D(101), D(99), register=register,
                      acknowledge=lambda submission, result: acknowledge(result.identity), record_outcome=record_outcome,
-                     recheck_stop=lambda: D(1))
+                     recheck_stop=lambda: D(1), can_submit=lambda: True)
 
 
 @pytest.mark.parametrize("dual", [False, True], ids=["one-way", "hedge"])

@@ -6,7 +6,7 @@ from requests.exceptions import Timeout
 
 from binance_bot.exchange import ExchangeError
 from binance_bot.models import EntryState
-from .test_entry_ownership import api_error, entry_setup, signal, snapshot
+from .test_entry_ownership import api_error, entry_setup, position_rows, signal, snapshot
 
 
 @pytest.fixture
@@ -242,14 +242,15 @@ def test_protection_failure_preserves_final_fill_for_monitor(entry):
     client.futures_cancel_order.side_effect = lambda **_: report("CANCELED", executedQty="3")
     service.ensure_protection.side_effect = [ExchangeError("synthetic protection failure"), True]
     context = service.execute(signal())
-    assert context.filled == 0 and context.terminal_fill_ready
+    assert context.filled == 3 and context.terminal_fill_ready
     assert context.observed_quantity == 3 and context.observed_status == "CANCELED"
+    client.futures_position_information.side_effect = lambda symbol, version: position_rows(symbol, long="3")
     assert not service.cleanup_if_flat("BTCUSDT")
 
     service.monitor_once()
 
     assert context.filled == 3 and context.average == 104
-    assert service.ensure_protection.call_args_list == [call(context)] * 2
+    assert service.ensure_protection.call_args_list == [call(context), call(context, reconcile=True)]
     assert client.futures_get_order.call_count == 2
     client.futures_cancel_order.assert_called_once()
     client.futures_create_order.assert_called_once()

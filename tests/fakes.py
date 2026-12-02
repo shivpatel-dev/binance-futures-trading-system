@@ -82,13 +82,13 @@ class FakeExchange:
             raise ExchangeError("Synthetic order not found")
         return protection_observation(order, intent, "Synthetic lookup")
 
-    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, record_outcome, recheck_stop,
+    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, record_outcome, recheck_stop, can_submit,
                 place_tp=True, place_sl=True):
         self.protections.append((quantity, tp, sl, place_tp, place_sl))
         side = "SELL" if intent.side == "BUY" else "BUY"
         common = dict(symbol=intent.signal.symbol, side=side, positionSide=intent.position_side)
         filters = self.filters(intent.signal.symbol)
-        if place_tp:
+        if place_tp and can_submit():
             identity = OrderIdentity("ordinary", len(self.protections) + 1, f"tp-{len(self.protections)}")
             args = dict(common, type="LIMIT", timeInForce="GTC", price=filters.price(tp),
                         quantity=filters.quantity(quantity), reduceOnly=intent.position_side == "BOTH")
@@ -98,7 +98,7 @@ class FakeExchange:
             self.orders.append(dict(row, identity=identity))
             acknowledge(submission, protection_observation(row, submission.intent, "Synthetic acknowledgement"))
             record_outcome("ordinary", ProtectionPlacementOutcome.ACKNOWLEDGED)
-        if place_sl and (not place_tp or recheck_stop() > 0):
+        if place_sl and (not place_tp or recheck_stop() > 0) and can_submit():
             identity = OrderIdentity("algo", len(self.protections) + 1, f"sl-{len(self.protections)}")
             args = dict(common, type="STOP_MARKET", triggerPrice=filters.price(sl), workingType="MARK_PRICE",
                         closePosition=True)
