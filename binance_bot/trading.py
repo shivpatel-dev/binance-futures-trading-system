@@ -11,6 +11,10 @@ from .models import ActiveOrder, EntryIntent, EntryMode, EntryState, Side
 log = logging.getLogger(__name__)
 _ENTRY_LOOKUP_ATTEMPTS = 3
 _ENTRY_LOOKUP_INTERVAL = 5
+_ENTRY_RECONCILE_ATTEMPTS = 6
+_ENTRY_RECONCILE_INTERVAL = 5
+_ENTRY_CANCEL_ATTEMPTS = 2
+_ENTRY_CANCEL_INTERVAL = 5
 
 
 def protection_prices(average: Decimal, side: Side, percent: Decimal):
@@ -137,6 +141,7 @@ class TradingService:
         return context
 
     def _confirm_entry(self, context, order):
+        self._observe_entry(context, order)
         context.order_id = order["orderId"]
         context.entry_state = EntryState.CONFIRMED
 
@@ -153,50 +158,113 @@ class TradingService:
                            "automatic lookups exhausted, operator reconciliation required")
             return
         self._confirm_entry(context, order)
-        self._reconcile_fill(context, order)
+        try:
+            self._reconcile_queried_entry(context, order["status"])
+        finally:
+            context.next_reconcile_at = self.clock() + _ENTRY_RECONCILE_INTERVAL
 
     def reconcile(self, context):
         """One serialized fill path for polling and websocket-triggered reconciliation."""
         symbol = context.signal.symbol
         with self._symbol_lock(symbol):
-            if context.entry_state == EntryState.NO_FILL:
+            if context.entry_state == EntryState.NO_FILL or context.filled > 0:
                 return True
             if context.entry_state != EntryState.CONFIRMED:
                 return False
-            order = self.exchange.order(symbol, context.order_id, intent=context.intent)
-            return self._reconcile_fill(context, order)
+            if context.terminal_fill_ready:
+                return self._attach_entry_protection(context)
+            return self._reconcile_queried_entry(context, self._read_entry(context))
 
-    def _reconcile_fill(self, context, order):
-        symbol = context.signal.symbol
+    def _observe_entry(self, context, order):
         quantity = Decimal(str(order["executedQty"]))
         status = order["status"]
-        if quantity > 0 and status not in TERMINAL_ORDER_STATUSES:
-            self.exchange.cancel_order(symbol, context.order_id)
-            order = self.exchange.order(symbol, context.order_id, intent=context.intent)
-            confirmed_quantity = Decimal(str(order["executedQty"]))
-            if confirmed_quantity < quantity:
-                raise ExchangeError("Order: executed quantity decreased after cancellation")
-            quantity = confirmed_quantity
-            status = order["status"]
+        if quantity < context.observed_quantity:
+            raise ExchangeError("Order: cumulative executed quantity decreased")
+        if context.observed_status in TERMINAL_ORDER_STATUSES and (
+            status != context.observed_status or quantity != context.observed_quantity
+        ):
+            raise ExchangeError("Order: conflicting terminal observation")
+
+        average = Decimal(str(order.get("avgPrice", "0")))
+        if quantity > 0 and average == 0:
+            average = Decimal(str(order.get("cumQuote", "0"))) / quantity
+        # An average from an earlier quantity cannot price additional fills.
+        if quantity > context.observed_quantity or average > 0:
+            context.observed_average = average
+        context.observed_quantity = quantity
+        context.observed_status = status
+        return status
+
+    def _read_entry(self, context):
+        order = self.exchange.order(context.signal.symbol, context.order_id, intent=context.intent)
+        return self._observe_entry(context, order)
+
+    def _cancel_partial_entry(self, context):
+        symbol = context.signal.symbol
+        context.cancel_attempts += 1
+        query_error = None
+        try:
+            order = self.exchange.cancel_order(symbol, context.order_id, intent=context.intent)
+            self._observe_entry(context, order)
+        except ExchangeError:
+            self.alert(f"[{symbol}] Entry cancellation unconfirmed; querying the original order")
+        finally:
+            # Re-read even if the write raises. Preserve an unexpected write
+            # exception if the follow-up read also fails with an exchange error.
+            try:
+                status = self._read_entry(context)
+            except ExchangeError as error:
+                query_error = error
+            finally:
+                context.next_cancel_at = self.clock() + _ENTRY_CANCEL_INTERVAL
+        if query_error is not None:
+            raise query_error
+        return status
+
+    def _reconcile_queried_entry(self, context, status):
+        if (status == "PARTIALLY_FILLED" and context.intent is not None and not self.config.dry_run
+                and context.cancel_attempts < _ENTRY_CANCEL_ATTEMPTS and self.clock() >= context.next_cancel_at):
+            status = self._cancel_partial_entry(context)
         if status not in TERMINAL_ORDER_STATUSES:
             return False
-        if quantity == 0:
+        if context.observed_quantity == 0:
             context.entry_state = EntryState.NO_FILL
-            self.alert(f"[{symbol}] Entry {status}, no fill")
+            self.alert(f"[{context.signal.symbol}] Entry {status}, no fill")
             return True
-        average = Decimal(str(order.get("avgPrice", "0")))
-        if average <= 0:
-            quote = Decimal(str(order.get("cumQuote", "0")))
-            average = quote / quantity
+        average = context.observed_average
         if not average.is_finite() or average <= 0:
             raise ExchangeError("Filled average is unavailable; refusing mark-price substitution")
         context.average = average
+        context.terminal_fill_ready = True
+        return self._attach_entry_protection(context)
+
+    def _attach_entry_protection(self, context):
+        quantity = context.observed_quantity
         # Query before any attachment, including after an ambiguous prior write.
         self.ensure_protection(context, filled_quantity=quantity)
         context.filled = quantity
         context.protection_until = self.clock() + 600
-        self.alert(f"[{symbol}] Filled qty={quantity} average={average}")
+        self.alert(f"[{context.signal.symbol}] Filled qty={quantity} average={context.average}")
         return True
+
+    def _monitor_pending_entry(self, context):
+        if context.terminal_fill_ready:
+            self.reconcile(context)
+            return
+        if context.reconcile_attempts >= _ENTRY_RECONCILE_ATTEMPTS or self.clock() < context.next_reconcile_at:
+            return
+        context.reconcile_attempts += 1
+        try:
+            self.reconcile(context)
+        finally:
+            context.next_reconcile_at = self.clock() + _ENTRY_RECONCILE_INTERVAL
+            if (context.reconcile_attempts == _ENTRY_RECONCILE_ATTEMPTS
+                    and context.entry_state == EntryState.CONFIRMED and not context.terminal_fill_ready):
+                client_id = context.intent.client_order_id if context.intent is not None else "unknown"
+                self.alert(f"[{context.signal.symbol}] Entry {client_id} orderId={context.order_id} unresolved "
+                           f"(last status={context.observed_status}, executed qty={context.observed_quantity}, "
+                           f"cancellation attempts={context.cancel_attempts}); automatic entry reconciliation "
+                           "exhausted, operator reconciliation required")
 
     def cleanup_if_flat(self, symbol):
         if self.config.dry_run:
@@ -281,7 +349,7 @@ class TradingService:
                         self._reconcile_uncertain_entry(context)
                     elif context.entry_state == EntryState.CONFIRMED:
                         if context.filled == 0:
-                            self.reconcile(context)
+                            self._monitor_pending_entry(context)
                         elif self.clock() < context.protection_until:
                             self.ensure_protection(context)
                 except ExchangeError:

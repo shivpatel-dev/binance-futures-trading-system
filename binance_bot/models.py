@@ -68,3 +68,11 @@ class ActiveOrder:
     lookup_attempts: int = 0
     next_lookup_at: float = 0
     cleanup_alerted: bool = False
+    observed_quantity: Decimal = Decimal(0)
+    observed_average: Decimal = Decimal(0)
+    observed_status: str | None = None
+    terminal_fill_ready: bool = False
+    cancel_attempts: int = 0
+    next_cancel_at: float = 0
+    reconcile_attempts: int = 0
+    next_reconcile_at: float = 0

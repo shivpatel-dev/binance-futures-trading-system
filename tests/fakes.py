@@ -40,14 +40,15 @@ class FakeExchange:
     def entry(self, intent):
         self.created.append(("entry", intent.quantity))
         self.snapshot = Position(D(5), D(0)) if intent.side == "BUY" else Position(D(0), D(5))
-        return {"orderId": 1}
+        return dict(orderId=1, status="NEW", executedQty="0")
 
     def order(self, symbol, order_id, *, intent=None):
         return self.fill.copy()
 
-    def cancel_order(self, symbol, order_id):
+    def cancel_order(self, symbol, order_id, *, intent=None):
         self.fill["status"] = "CANCELED"
         self.cancellations.append(order_id)
+        return self.fill.copy()
 
     def cancel_all(self, symbol):
         self.cancellations.append(symbol)

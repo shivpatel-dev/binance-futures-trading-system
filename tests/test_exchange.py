@@ -57,11 +57,12 @@ def test_hedge_snapshot_requires_both_sides_and_normalizes_short():
     assert exchange.position("BTCUSDT").short == 3
 
 
-def tracked_order(exchange, *, filled="0"):
+def tracked_order(exchange, *, filled="0", owned=False):
     alerts = []
     service = TradingService(exchange.config, exchange, alerts.append, clock=lambda: 0)
     signal = parse_signal("long BTCUSDT entry CMP")
-    context = ActiveOrder(signal, 1, filled=D(filled), average=D("100"), protection_until=600)
+    intent = EntryIntent(signal, "test-entry", "5", "BOTH") if owned else None
+    context = ActiveOrder(signal, 1, filled=D(filled), average=D("100"), protection_until=600, intent=intent)
     service._active[signal.symbol] = context
     return service, context, alerts
 
@@ -71,6 +72,11 @@ def order_snapshot(status, executed_qty, **fields):
                     status=status, executedQty=executed_qty)
     snapshot.update(fields)
     return snapshot
+
+
+def owned_order_snapshot(status, executed_qty, **fields):
+    return order_snapshot(status, executed_qty, clientOrderId="test-entry", side="BUY", positionSide="BOTH",
+                          type="MARKET", **fields)
 
 
 @pytest.mark.parametrize("dual", [False, True], ids=["one-way", "hedge"])
@@ -222,16 +228,16 @@ def test_valid_zero_fill_terminal_order_retires_context(status):
 
 
 @pytest.mark.parametrize("after_cancel", [
-    order_snapshot("FILLED", "0"),
-    order_snapshot("CANCELED", "0"),
-    order_snapshot("CANCELED", "1", avgPrice="100", cumQuote="100"),
-    order_snapshot("CANCELED", "NaN"),
+    owned_order_snapshot("FILLED", "0"),
+    owned_order_snapshot("CANCELED", "0"),
+    owned_order_snapshot("CANCELED", "1", avgPrice="100", cumQuote="100"),
+    owned_order_snapshot("CANCELED", "NaN"),
 ])
 def test_invalid_post_cancel_read_keeps_pending_context(after_cancel):
     exchange, client = adapter()
-    service, context, alerts = tracked_order(exchange)
-    client.futures_get_order.side_effect = [order_snapshot("PARTIALLY_FILLED", "2", avgPrice="100"), after_cancel]
-    client.futures_cancel_order.return_value = order_snapshot("CANCELED", "2", avgPrice="100")
+    service, context, alerts = tracked_order(exchange, owned=True)
+    client.futures_get_order.side_effect = [owned_order_snapshot("PARTIALLY_FILLED", "2", avgPrice="100"), after_cancel]
+    client.futures_cancel_order.return_value = owned_order_snapshot("CANCELED", "2", avgPrice="100")
 
     service.monitor_once()
 
@@ -247,7 +253,7 @@ def test_invalid_post_cancel_read_keeps_pending_context(after_cancel):
 @pytest.mark.parametrize("partial", [False, True])
 def test_valid_terminal_fill_reconciles_with_protection(partial):
     exchange, client = adapter()
-    service, context, _ = tracked_order(exchange)
+    service, context, _ = tracked_order(exchange, owned=True)
     client.futures_position_information.return_value[0]["positionAmt"] = "5"
     client.futures_get_open_orders.return_value = [
         dict(symbol="BTCUSDT", orderId=2, side="SELL", positionSide="BOTH", type="LIMIT", price="101"),
@@ -256,11 +262,11 @@ def test_valid_terminal_fill_reconciles_with_protection(partial):
         dict(symbol="BTCUSDT", algoId=3, side="SELL", positionSide="BOTH", orderType="STOP_MARKET", triggerPrice="99"),
     ]
     if partial:
-        canceled = order_snapshot("CANCELED", "3", avgPrice="100")
-        client.futures_get_order.side_effect = [order_snapshot("PARTIALLY_FILLED", "2", avgPrice="100"), canceled]
+        canceled = owned_order_snapshot("CANCELED", "3", avgPrice="100")
+        client.futures_get_order.side_effect = [owned_order_snapshot("PARTIALLY_FILLED", "2", avgPrice="100"), canceled]
         client.futures_cancel_order.return_value = canceled
     else:
-        client.futures_get_order.return_value = order_snapshot("FILLED", "5", cumQuote="500")
+        client.futures_get_order.return_value = owned_order_snapshot("FILLED", "5", cumQuote="500")
 
     assert service.reconcile(context)
     assert context.filled == (3 if partial else 5)
@@ -340,6 +346,7 @@ def test_dry_run_adapter_blocks_all_writes():
             operation()
     client.futures_create_order.assert_not_called()
     client.futures_change_leverage.assert_not_called()
+    client.futures_cancel_order.assert_not_called()
     client.futures_cancel_all_open_orders.assert_not_called()
 
 
