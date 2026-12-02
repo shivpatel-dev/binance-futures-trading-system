@@ -1,6 +1,6 @@
 """Binance transport and exchange precision. No clients are created on import."""
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP, localcontext
 import re
 import threading
 import time
@@ -63,19 +63,24 @@ def _remote_decimal(data, field, operation, *, default=None):
     return amount
 
 
-def _validate_order_snapshot(data, operation):
+def _order_quantities(data, operation):
     status = data.get("status")
     if not isinstance(status, str) or status not in _ORDER_STATUSES:
         raise ExchangeError(f"{operation}: invalid status")
     original = _remote_decimal(data, "origQty", operation)
     executed = _remote_decimal(data, "executedQty", operation)
-    average = _remote_decimal(data, "avgPrice", operation, default="0")
-    quote = _remote_decimal(data, "cumQuote", operation, default="0")
     if (original <= 0 or executed < 0 or executed > original
             or (status == "FILLED") != (executed == original)
             or (status == "PARTIALLY_FILLED" and executed == 0)
             or (status in {"NEW", "REJECTED"} and executed != 0)):
         raise ExchangeError(f"{operation}: inconsistent order quantities")
+    return original, executed
+
+
+def _validate_order_snapshot(data, operation):
+    original, executed = _order_quantities(data, operation)
+    average = _remote_decimal(data, "avgPrice", operation, default="0")
+    quote = _remote_decimal(data, "cumQuote", operation, default="0")
     if average < 0 or quote < 0 or (executed == 0 and (average != 0 or quote != 0)):
         raise ExchangeError(f"{operation}: inconsistent fill price or quote")
     return original
@@ -100,6 +105,68 @@ def _validate_open_order(data, operation):
         raise ExchangeError(f"{operation}: invalid order fields")
     if order_type == "LIMIT" and _remote_decimal(data, "price", operation) <= 0:
         raise ExchangeError(f"{operation}: invalid price")
+
+
+def _response_bool(data, field, operation):
+    value = data.get(field)
+    if type(value) is not bool:
+        raise ExchangeError(f"{operation}: invalid {field}")
+    return value
+
+
+def take_profit_covers(order, price, quantity, position_side):
+    """Evaluate an owned ordinary LIMIT order against the observed exposure."""
+    operation = "Take-profit snapshot"
+    original, executed = _order_quantities(order, operation)
+    limit = _remote_decimal(order, "price", operation)
+    reduce_only = _response_bool(order, "reduceOnly", operation)
+    close_position = _response_bool(order, "closePosition", operation)
+    time_in_force = order.get("timeInForce")
+    if (order["status"] not in ("NEW", "PARTIALLY_FILLED")
+            or order.get("origType") != "LIMIT" or close_position or limit <= 0
+            or time_in_force not in ("GTC", "IOC", "FOK", "GTX", "GTD", "RPI")):
+        raise ExchangeError(f"{operation}: inconsistent open LIMIT order")
+    if time_in_force == "GTC" and "goodTillDate" in order:
+        expiry = order["goodTillDate"]
+        if type(expiry) is not int or expiry != 0:
+            raise ExchangeError(f"{operation}: inconsistent GTC expiry")
+    with localcontext() as arithmetic:
+        scale = min(original.as_tuple().exponent, executed.as_tuple().exponent)
+        arithmetic.prec = max(arithmetic.prec, original.adjusted() - scale + 1)
+        remaining = original - executed
+    return (time_in_force == "GTC" and limit == price and remaining == quantity
+            and reduce_only == (position_side == "BOTH"))
+
+
+def stop_loss_covers(order, price, quantity, position_side, working_type):
+    """Evaluate an owned conditional STOP_MARKET before it has triggered."""
+    operation = "Stop-loss snapshot"
+    if order.get("algoType") != "CONDITIONAL" or order.get("algoStatus") != "NEW":
+        raise ExchangeError(f"{operation}: order is not confirmed armed")
+    if (("actualOrderId" in order and order["actualOrderId"] != "")
+            or ("triggerTime" in order and (type(order["triggerTime"]) is not int or order["triggerTime"] != 0))):
+        raise ExchangeError(f"{operation}: trigger evidence contradicts NEW status")
+    trigger = _remote_decimal(order, "triggerPrice", operation)
+    close_position = _response_bool(order, "closePosition", operation)
+    reduce_only = _response_bool(order, "reduceOnly", operation)
+    price_protect = _response_bool(order, "priceProtect", operation)
+    reference = order.get("workingType")
+    if trigger <= 0 or reference not in ("MARK_PRICE", "CONTRACT_PRICE"):
+        raise ExchangeError(f"{operation}: invalid trigger configuration")
+
+    # A close-all stop has no fixed quantity. Binance represents this as zero
+    # when the quantity field is present.
+    if close_position:
+        if reduce_only or ("quantity" in order and _remote_decimal(order, "quantity", operation) != 0):
+            raise ExchangeError(f"{operation}: conflicting close-position fields")
+        closes_exposure = True
+    else:
+        fixed = _remote_decimal(order, "quantity", operation)
+        if fixed <= 0:
+            raise ExchangeError(f"{operation}: invalid fixed quantity")
+        closes_exposure = fixed == quantity and reduce_only == (position_side == "BOTH")
+    # The existing submission leaves priceProtect at Binance's false default.
+    return trigger == price and reference == working_type and not price_protect and closes_exposure
 
 
 def _order_identity(data, family, operation):
@@ -261,14 +328,18 @@ class BinanceExchange:
         _require_symbol_rows(orders, symbol, "Open orders")
         conditional = self._call("futures_get_open_algo_orders", symbol=symbol)
         _require_symbol_rows(conditional, symbol, "Open algo orders")
-        normalized = [dict(row, type=row.get("orderType", row.get("type")),
-                           stopPrice=row.get("triggerPrice", row.get("stopPrice", "0")))
-                      for row in conditional]
         result = []
         for rows, family, operation in ((orders, "ordinary", "Open orders"),
-                                        (normalized, "algo", "Open algo orders")):
+                                        (conditional, "algo", "Open algo orders")):
             order_ids, client_ids = set(), set()
             for row in rows:
+                if family == "algo":
+                    if ("orderId" in row or "clientOrderId" in row
+                            or ("type" in row and row["type"] != row.get("orderType"))):
+                        raise ExchangeError(f"{operation}: conflicting order family fields")
+                    row = dict(row, type=row.get("orderType"))
+                elif "algoId" in row or "clientAlgoId" in row:
+                    raise ExchangeError(f"{operation}: conflicting order family fields")
                 _validate_open_order(row, operation)
                 identity = _order_identity(row, family, operation)
                 if identity.order_id in order_ids or identity.client_id in client_ids:
@@ -338,16 +409,24 @@ class BinanceExchange:
             if not isinstance(data, dict) or type(data.get("code")) is not int or data["code"] != 200:
                 raise ExchangeError(f"{method}: invalid cancellation acknowledgement")
 
-    def _submit_protection(self, family, position_side, **args):
+    def _submit_protection(self, family, position_side, submission_unknown, **args):
         method = "futures_create_order"
         id_field, type_field = ("orderId", "type") if family == "ordinary" else ("algoId", "orderType")
-        data = self._order_call(method, mutation=True, id_field=id_field, **args)
-        if (data.get("side") != args["side"] or data.get("positionSide") != position_side
-                or data.get(type_field) != args["type"]):
-            raise ExchangeError(f"{method}: response does not match protection intent")
-        return _order_identity(data, family, method)
+        try:
+            data = self._order_call(method, mutation=True, id_field=id_field, **args)
+            if (data.get("side") != args["side"] or data.get("positionSide") != position_side
+                    or data.get(type_field) != args["type"]):
+                raise ExchangeError(f"{method}: response does not match protection intent")
+            return _order_identity(data, family, method)
+        except OrderRejected:
+            raise
+        except Exception:
+            # A failed response or local error may follow an accepted write.
+            submission_unknown(family)
+            raise
 
-    def protect(self, intent, quantity, tp, sl, *, acknowledge, recheck_stop, place_tp=True, place_sl=True):
+    def protect(self, intent, quantity, tp, sl, *, acknowledge, recheck_stop, submission_unknown,
+                place_tp=True, place_sl=True):
         filters = self.filters(intent.signal.symbol)
         args = dict(symbol=intent.signal.symbol, side="SELL" if intent.side == "BUY" else "BUY")
         position_side = intent.position_side
@@ -356,7 +435,8 @@ class BinanceExchange:
         else:
             args["reduceOnly"] = True
         if place_tp:
-            acknowledge(self._submit_protection("ordinary", position_side, **args, type="LIMIT", timeInForce="GTC",
+            acknowledge(self._submit_protection("ordinary", position_side, submission_unknown,
+                                                **args, type="LIMIT", timeInForce="GTC",
                                                 price=filters.price(tp), quantity=filters.quantity(quantity)))
         if not place_sl or (place_tp and recheck_stop() <= 0):
             return
@@ -364,7 +444,7 @@ class BinanceExchange:
         args.pop("reduceOnly", None)
         args.update(type="STOP_MARKET", stopPrice=filters.price(sl), workingType=self.config.working_type)
         try:
-            identity = self._submit_protection("algo", position_side, **args, closePosition=True)
+            identity = self._submit_protection("algo", position_side, submission_unknown, **args, closePosition=True)
         except OrderRejected:
             # Only an explicit incompatible-parameter rejection permits a quantity fallback.
             quantity = recheck_stop()
@@ -372,7 +452,8 @@ class BinanceExchange:
                 return
             if position_side == "BOTH":
                 args["reduceOnly"] = True
-            identity = self._submit_protection("algo", position_side, **args, quantity=filters.quantity(quantity))
+            identity = self._submit_protection("algo", position_side, submission_unknown, **args,
+                                               quantity=filters.quantity(quantity))
         acknowledge(identity)
 
     def start_stream(self, callback):

@@ -15,6 +15,7 @@ from binance_bot.exchange import BinanceExchange, ExchangeError
 from binance_bot.models import ActiveOrder, EntryIntent
 from binance_bot.signal_parser import parse_signal
 from binance_bot.trading import TradingService
+from .fakes import protection_response
 
 
 def adapter(dry_run=False, dual=False):
@@ -81,19 +82,10 @@ def owned_order_snapshot(status, executed_qty, **fields):
                           type="MARKET", **fields)
 
 
-def protection_response(args, order_id, client_id):
-    fields = dict(symbol=args["symbol"], side=args["side"], positionSide=args.get("positionSide", "BOTH"))
-    if args["type"] == "LIMIT":
-        return dict(fields, orderId=order_id, clientOrderId=client_id, type="LIMIT",
-                    price=args["price"], origQty=args["quantity"], reduceOnly=args.get("reduceOnly", False))
-    return dict(fields, algoId=order_id, clientAlgoId=client_id, orderType="STOP_MARKET",
-                triggerPrice=args["stopPrice"], closePosition=args.get("closePosition", False),
-                quantity=args.get("quantity", "0"))
-
-
 def submit_protection(exchange, *, dual=False, acknowledge=lambda identity: None):
     intent = EntryIntent(parse_signal("long BTCUSDT entry CMP"), "test-entry", "1.000", "LONG" if dual else "BOTH")
-    exchange.protect(intent, D(1), D(101), D(99), acknowledge=acknowledge, recheck_stop=lambda: D(1))
+    exchange.protect(intent, D(1), D(101), D(99), acknowledge=acknowledge, recheck_stop=lambda: D(1),
+                     submission_unknown=lambda family: None)
 
 
 @pytest.mark.parametrize("dual", [False, True], ids=["one-way", "hedge"])

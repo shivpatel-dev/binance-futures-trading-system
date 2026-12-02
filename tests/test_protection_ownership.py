@@ -4,7 +4,7 @@ import pytest
 from requests.exceptions import Timeout
 
 from .test_entry_ownership import api_error, assert_no_cleanup, entry_setup, position_rows, signal, snapshot
-from .test_exchange import protection_response
+from .fakes import protection_response
 
 
 class ExchangeScenario:
