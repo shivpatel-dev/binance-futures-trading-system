@@ -1,6 +1,6 @@
 # Protection order verification
 
-The service verifies take-profit and stop-loss coverage independently against the latest attributable exposure for the reserved symbol. Initial attachment, monitor checks, and post-placement reads use the same checks. Each order must match its recorded exchange ID and client ID, order family, symbol, closing direction, and position side. A validated acknowledgement or targeted query records ownership evidence. Coverage requires fresh position and open-order snapshots. [Issue #17](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/17) · [Issue #19](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/19) · [Entry admission and position ownership](ENTRY_OWNERSHIP.md)
+The service verifies take-profit and stop-loss coverage independently against the latest attributable exposure for the reserved symbol. Initial attachment, monitor checks, and post-placement reads use the same checks. Each order must match its recorded exchange ID and client ID, order family, symbol, closing direction, and position side. A validated acknowledgement or targeted query records ownership evidence. Coverage requires fresh position and open-order snapshots. [Issue #17](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/17) · [Issue #19](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/19) · [Issue #21](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/21) · [Entry admission and position ownership](ENTRY_OWNERSHIP.md)
 
 ## Ordinary take-profit
 
@@ -27,7 +27,13 @@ Stop-loss uses a conditional algo `STOP_MARKET` with `algoStatus: NEW`. Its `tri
 | Inadequate | The owned order is visible but has incompatible coverage or settings. The service reports the leg and leaves that order in place. |
 | Unknown | Evidence is unavailable, invalid, contradictory, transitional, or unresolved. The service defers protection writes and retains the symbol reservation when reconciliation remains unresolved. |
 
-The service rechecks both legs after placement and uses fresh snapshots before proceeding from a take-profit write to a stop write or to the quantity fallback. Unresolved protection continues to block further protection writes and symbol release.
+## Placement outcomes
+
+The placement log records independent outcomes for take-profit and stop-loss on each pass. A leg can be unattempted, fail a local check before submission, receive a definitive rejection or a validated acknowledgement, or have an ambiguous submission. Each submitted order retains its intent and any validated acknowledgement within the entry lifecycle, including when the other leg fails. A quantity fallback has its own submission record. Coverage still requires a fresh position and open-order observation after handled placement outcomes. For example, a rejected take-profit can be absent while a stop verifies, leaving overall protection unconfirmed.
+
+Take-profit is attempted first when both legs are absent. After a validated take-profit acknowledgement, definitive rejection, or a local failure established to affect only take-profit, the service refreshes position mode, exposure, and both order snapshots before considering the stop. A stop write requires the same reserved entry lifecycle, positive attributable exposure, trustworthy ownership and coverage observations, and an absent stop. Existing verified and inadequate stops stay in place. A flat position, ownership conflict, unavailable or malformed recheck, or unresolved protection blocks the write. A compatible close-position rejection requires the same fresh checks before a quantity fallback.
+
+An ambiguous write, including a malformed acknowledgement, retains its original intent and blocks further protection writes and symbol release pending reconciliation. Unexpected programming errors surface through the runtime while preserving any registered intent and validated acknowledgements. During the existing repair window, the monitor can revisit genuinely absent legs independently. Read-only reconciliation remains subject to the existing cooldown and lookup budget.
 
 ## Submission identity and reconciliation
 

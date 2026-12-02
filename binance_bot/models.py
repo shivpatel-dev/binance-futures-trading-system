@@ -106,6 +106,14 @@ class ProtectionSubmissionState(Enum):
     TERMINAL = "terminal"
 
 
+class ProtectionPlacementOutcome(Enum):
+    NOT_ATTEMPTED = "not attempted"
+    PRE_SUBMISSION_FAILURE = "pre-submission failure"
+    REJECTED = "rejected"
+    ACKNOWLEDGED = "acknowledged"
+    AMBIGUOUS = "ambiguous"
+
+
 @dataclass
 class ProtectionSubmission:
     intent: ProtectionIntent

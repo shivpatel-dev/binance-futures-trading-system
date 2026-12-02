@@ -1,6 +1,6 @@
 from decimal import Decimal as D
 from binance_bot.exchange import ExchangeError, Filters, protection_observation
-from binance_bot.models import OrderIdentity, Position, ProtectionIntent
+from binance_bot.models import OrderIdentity, Position, ProtectionIntent, ProtectionPlacementOutcome
 
 
 def protection_response(args, order_id, client_id=None):
@@ -82,7 +82,7 @@ class FakeExchange:
             raise ExchangeError("Synthetic order not found")
         return protection_observation(order, intent, "Synthetic lookup")
 
-    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, recheck_stop,
+    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, record_outcome, recheck_stop,
                 place_tp=True, place_sl=True):
         self.protections.append((quantity, tp, sl, place_tp, place_sl))
         side = "SELL" if intent.side == "BUY" else "BUY"
@@ -97,6 +97,7 @@ class FakeExchange:
             row = protection_response(args, identity.order_id, identity.client_id)
             self.orders.append(dict(row, identity=identity))
             acknowledge(submission, protection_observation(row, submission.intent, "Synthetic acknowledgement"))
+            record_outcome("ordinary", ProtectionPlacementOutcome.ACKNOWLEDGED)
         if place_sl and (not place_tp or recheck_stop() > 0):
             identity = OrderIdentity("algo", len(self.protections) + 1, f"sl-{len(self.protections)}")
             args = dict(common, type="STOP_MARKET", triggerPrice=filters.price(sl), workingType="MARK_PRICE",
@@ -106,3 +107,4 @@ class FakeExchange:
             row = protection_response(args, identity.order_id, identity.client_id)
             self.orders.append(dict(row, type="STOP_MARKET", identity=identity))
             acknowledge(submission, protection_observation(row, submission.intent, "Synthetic acknowledgement"))
+            record_outcome("algo", ProtectionPlacementOutcome.ACKNOWLEDGED)
