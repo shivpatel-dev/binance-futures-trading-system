@@ -1,6 +1,6 @@
 from decimal import Decimal as D
 from binance_bot.exchange import Filters
-from binance_bot.models import Position
+from binance_bot.models import OrderIdentity, Position
 
 
 class FakeExchange:
@@ -48,15 +48,23 @@ class FakeExchange:
     def cancel_order(self, symbol, order_id, *, intent=None):
         self.fill["status"] = "CANCELED"
         self.cancellations.append(order_id)
+        quantity = D(self.fill["executedQty"])
+        self.snapshot = Position(quantity, D(0)) if intent.side == "BUY" else Position(D(0), quantity)
         return self.fill.copy()
 
     def cancel_all(self, symbol):
         self.cancellations.append(symbol)
 
-    def protect(self, signal, quantity, tp, sl, *, place_tp=True, place_sl=True):
+    def protect(self, intent, quantity, tp, sl, *, acknowledge, recheck_stop, place_tp=True, place_sl=True):
         self.protections.append((quantity, tp, sl, place_tp, place_sl))
-        side = "SELL" if signal.side == "LONG" else "BUY"
+        side = "SELL" if intent.side == "BUY" else "BUY"
         if place_tp:
-            self.orders.append(dict(type="LIMIT", side=side, price=str(tp)))
-        if place_sl:
-            self.orders.append(dict(type="STOP_MARKET", side=side, stopPrice=str(sl)))
+            identity = OrderIdentity("ordinary", len(self.protections) + 1, f"tp-{len(self.protections)}")
+            self.orders.append(dict(type="LIMIT", side=side, positionSide=intent.position_side,
+                                    price=str(tp), identity=identity))
+            acknowledge(identity)
+        if place_sl and (not place_tp or recheck_stop() > 0):
+            identity = OrderIdentity("algo", len(self.protections) + 1, f"sl-{len(self.protections)}")
+            self.orders.append(dict(type="STOP_MARKET", side=side, positionSide=intent.position_side,
+                                    stopPrice=str(sl), identity=identity))
+            acknowledge(identity)

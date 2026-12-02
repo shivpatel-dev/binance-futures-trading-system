@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 
@@ -56,6 +56,13 @@ class EntryState(Enum):
     NO_FILL = "no_fill"
 
 
+@dataclass(frozen=True)
+class OrderIdentity:
+    family: str
+    order_id: int
+    client_id: str
+
+
 @dataclass
 class ActiveOrder:
     signal: TradeSignal
@@ -76,3 +83,6 @@ class ActiveOrder:
     next_cancel_at: float = 0
     reconcile_attempts: int = 0
     next_reconcile_at: float = 0
+    remaining_exposure: Decimal | None = None
+    ownership_conflict: str | None = None
+    protection_identities: dict[tuple[str, int], OrderIdentity] = field(default_factory=dict)

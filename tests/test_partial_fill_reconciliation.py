@@ -1,5 +1,4 @@
 from dataclasses import replace
-from decimal import Decimal
 from unittest.mock import Mock, call
 
 import pytest
@@ -50,7 +49,7 @@ def test_cancel_exception_immediately_finds_racing_full_fill(entry, cancel_error
     assert context.observed_status == "FILLED"
     assert context.observed_quantity == context.filled == 5
     assert context.average == 103
-    service.ensure_protection.assert_called_once_with(context, filled_quantity=Decimal(5))
+    service.ensure_protection.assert_called_once_with(context)
     client.futures_create_order.assert_called_once()
 
 
@@ -99,7 +98,7 @@ def test_cancel_ack_records_extra_fill_but_requires_consistent_terminal_query(en
     service.monitor_once()
 
     assert context.filled == 3 and context.average == 102
-    service.ensure_protection.assert_called_once_with(context, filled_quantity=Decimal(3))
+    service.ensure_protection.assert_called_once_with(context)
     client.futures_create_order.assert_called_once()
 
 
@@ -124,7 +123,7 @@ def test_cancel_response_with_invalid_evidence_cannot_complete_entry(entry, chan
     now[0] = 5
     service.monitor_once()
     assert context.filled == 3
-    service.ensure_protection.assert_called_once_with(context, filled_quantity=Decimal(3))
+    service.ensure_protection.assert_called_once_with(context)
     client.futures_cancel_order.assert_called_once()
 
 
@@ -154,7 +153,7 @@ def test_partial_ack_and_reads_retain_cumulative_quantity_across_handoff(entry):
     now[0] += 5
     service.monitor_once()
     assert context.filled == 3 and context.average == 101
-    service.ensure_protection.assert_called_once_with(context, filled_quantity=Decimal(3))
+    service.ensure_protection.assert_called_once_with(context)
 
 
 def test_second_cancellation_requires_fresh_partial_query_and_is_last_attempt(entry):
@@ -250,7 +249,7 @@ def test_protection_failure_preserves_final_fill_for_monitor(entry):
     service.monitor_once()
 
     assert context.filled == 3 and context.average == 104
-    assert service.ensure_protection.call_args_list == [call(context, filled_quantity=Decimal(3))] * 2
+    assert service.ensure_protection.call_args_list == [call(context)] * 2
     assert client.futures_get_order.call_count == 2
     client.futures_cancel_order.assert_called_once()
     client.futures_create_order.assert_called_once()

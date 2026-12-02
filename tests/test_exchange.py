@@ -61,8 +61,10 @@ def tracked_order(exchange, *, filled="0", owned=False):
     alerts = []
     service = TradingService(exchange.config, exchange, alerts.append, clock=lambda: 0)
     signal = parse_signal("long BTCUSDT entry CMP")
-    intent = EntryIntent(signal, "test-entry", "5", "BOTH") if owned else None
-    context = ActiveOrder(signal, 1, filled=D(filled), average=D("100"), protection_until=600, intent=intent)
+    side = "LONG" if exchange.client.futures_get_position_mode.return_value["dualSidePosition"] else "BOTH"
+    intent = EntryIntent(signal, "test-entry", "5", side) if owned or D(filled) else None
+    context = ActiveOrder(signal, 1, filled=D(filled), average=D("100"), protection_until=600, intent=intent,
+                          observed_quantity=D(filled), terminal_fill_ready=D(filled) > 0)
     service._active[signal.symbol] = context
     return service, context, alerts
 
@@ -77,6 +79,21 @@ def order_snapshot(status, executed_qty, **fields):
 def owned_order_snapshot(status, executed_qty, **fields):
     return order_snapshot(status, executed_qty, clientOrderId="test-entry", side="BUY", positionSide="BOTH",
                           type="MARKET", **fields)
+
+
+def protection_response(args, order_id, client_id):
+    fields = dict(symbol=args["symbol"], side=args["side"], positionSide=args.get("positionSide", "BOTH"))
+    if args["type"] == "LIMIT":
+        return dict(fields, orderId=order_id, clientOrderId=client_id, type="LIMIT",
+                    price=args["price"], origQty=args["quantity"], reduceOnly=args.get("reduceOnly", False))
+    return dict(fields, algoId=order_id, clientAlgoId=client_id, orderType="STOP_MARKET",
+                triggerPrice=args["stopPrice"], closePosition=args.get("closePosition", False),
+                quantity=args.get("quantity", "0"))
+
+
+def submit_protection(exchange, *, dual=False, acknowledge=lambda identity: None):
+    intent = EntryIntent(parse_signal("long BTCUSDT entry CMP"), "test-entry", "1.000", "LONG" if dual else "BOTH")
+    exchange.protect(intent, D(1), D(101), D(99), acknowledge=acknowledge, recheck_stop=lambda: D(1))
 
 
 @pytest.mark.parametrize("dual", [False, True], ids=["one-way", "hedge"])
@@ -219,8 +236,8 @@ def test_missing_order_field_is_unknown(field):
 @pytest.mark.parametrize("status", ["CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"])
 def test_valid_zero_fill_terminal_order_retires_context(status):
     exchange, client = adapter()
-    service, context, _ = tracked_order(exchange)
-    client.futures_get_order.return_value = order_snapshot(status, "0")
+    service, context, _ = tracked_order(exchange, owned=True)
+    client.futures_get_order.return_value = owned_order_snapshot(status, "0")
     service.monitor_once()
     assert not service._active
     client.futures_cancel_order.assert_not_called()
@@ -254,13 +271,15 @@ def test_invalid_post_cancel_read_keeps_pending_context(after_cancel):
 def test_valid_terminal_fill_reconciles_with_protection(partial):
     exchange, client = adapter()
     service, context, _ = tracked_order(exchange, owned=True)
-    client.futures_position_information.return_value[0]["positionAmt"] = "5"
-    client.futures_get_open_orders.return_value = [
-        dict(symbol="BTCUSDT", orderId=2, side="SELL", positionSide="BOTH", type="LIMIT", price="101"),
-    ]
-    client.futures_get_open_algo_orders.return_value = [
-        dict(symbol="BTCUSDT", algoId=3, side="SELL", positionSide="BOTH", orderType="STOP_MARKET", triggerPrice="99"),
-    ]
+    client.futures_position_information.return_value[0]["positionAmt"] = "3" if partial else "5"
+
+    def create(**args):
+        response = protection_response(args, 2, "tp" if args["type"] == "LIMIT" else "sl")
+        endpoint = client.futures_get_open_orders if args["type"] == "LIMIT" else client.futures_get_open_algo_orders
+        endpoint.return_value.append(response)
+        return response
+
+    client.futures_create_order.side_effect = create
     if partial:
         canceled = owned_order_snapshot("CANCELED", "3", avgPrice="100")
         client.futures_get_order.side_effect = [owned_order_snapshot("PARTIALLY_FILLED", "2", avgPrice="100"), canceled]
@@ -272,7 +291,8 @@ def test_valid_terminal_fill_reconciles_with_protection(partial):
     assert context.filled == (3 if partial else 5)
     assert context.average == 100
     assert client.futures_cancel_order.call_count == int(partial)
-    client.futures_create_order.assert_not_called()
+    assert client.futures_create_order.call_count == 2
+    assert not context.ownership_conflict
 
 
 @pytest.mark.parametrize("price", [None, "NaN", "sNaN", "-1", "0", "synthetic-private-value"])
@@ -281,7 +301,8 @@ def test_malformed_limit_price_does_not_authorize_protection(price):
     service, context, alerts = tracked_order(exchange, filled="2")
     client.futures_position_information.return_value[0]["positionAmt"] = "2"
     client.futures_get_open_orders.return_value = [
-        dict(symbol="BTCUSDT", orderId=2, side="SELL", positionSide="BOTH", type="LIMIT", price=price),
+        dict(symbol="BTCUSDT", orderId=2, clientOrderId="tp", side="SELL", positionSide="BOTH",
+             type="LIMIT", price=price),
     ]
 
     service.monitor_once()
@@ -327,7 +348,8 @@ def test_order_query_failure_cannot_be_empty(monkeypatch):
 def test_algo_order_normalization_and_cleanup():
     exchange, client = adapter()
     client.futures_get_open_algo_orders.return_value = [
-        dict(symbol="BTCUSDT", algoId=2, orderType="STOP_MARKET", triggerPrice="99", side="SELL", positionSide="BOTH")
+        dict(symbol="BTCUSDT", algoId=2, clientAlgoId="sl", orderType="STOP_MARKET", triggerPrice="99",
+             side="SELL", positionSide="BOTH")
     ]
     assert exchange.open_orders("BTCUSDT")[0]["type"] == "STOP_MARKET"
     exchange.cancel_all("BTCUSDT")
@@ -341,7 +363,7 @@ def test_dry_run_adapter_blocks_all_writes():
     intent = EntryIntent(signal, "test-entry", "1.000", "BOTH")
     for operation in (lambda: exchange.entry(intent), lambda: exchange.leverage("BTCUSDT", 5),
                       lambda: exchange.cancel_all("BTCUSDT"), lambda: exchange.cancel_order("BTCUSDT", 1),
-                      lambda: exchange.protect(signal, D(1), D(101), D(99))):
+                      lambda: submit_protection(exchange)):
         with pytest.raises(ExchangeError):
             operation()
     client.futures_create_order.assert_not_called()
@@ -353,13 +375,17 @@ def test_dry_run_adapter_blocks_all_writes():
 @pytest.mark.parametrize("dual", [False, True])
 def test_protection_parameters(dual):
     exchange, client = adapter(dual=dual)
-    client.futures_create_order.side_effect = [dict(symbol="BTCUSDT", orderId=1), dict(symbol="BTCUSDT", algoId=2)]
-    exchange.protect(parse_signal("long BTCUSDT entry CMP"), D(1), D(101), D(99))
+    client.futures_create_order.side_effect = lambda **args: protection_response(args, 1, "same-client-id")
+    acknowledgements = []
+    submit_protection(exchange, dual=dual, acknowledge=acknowledgements.append)
     tp, sl = [call.kwargs for call in client.futures_create_order.call_args_list]
     assert tp["type"] == "LIMIT" and sl["type"] == "STOP_MARKET"
     assert sl["closePosition"] is True and "reduceOnly" not in sl
     assert ("reduceOnly" in tp) is not dual
     assert (tp.get("positionSide") == "LONG") is dual
+    assert [(identity.family, identity.order_id, identity.client_id) for identity in acknowledgements] == [
+        ("ordinary", 1, "same-client-id"), ("algo", 1, "same-client-id")]
+    client.futures_get_position_mode.assert_not_called()
 
 
 def test_ambiguous_write_is_never_replayed():
@@ -401,9 +427,13 @@ def test_transport_position_failure_is_explicit(monkeypatch):
 def test_explicit_stop_rejection_allows_quantity_fallback():
     exchange, client = adapter()
     rejection = BinanceAPIException(Mock(), 400, '{"code": -4136, "msg": "rejected"}')
-    client.futures_create_order.side_effect = [dict(symbol="BTCUSDT", orderId=1), rejection,
-                                               dict(symbol="BTCUSDT", algoId=2)]
-    exchange.protect(parse_signal("long BTCUSDT entry CMP"), D(1), D(101), D(99))
+    def create(**args):
+        if args.get("closePosition"):
+            raise rejection
+        return protection_response(args, 1, "synthetic-protection")
+
+    client.futures_create_order.side_effect = create
+    submit_protection(exchange)
     fallback = client.futures_create_order.call_args.kwargs
     assert fallback["quantity"] == "1.000" and fallback["reduceOnly"] is True
     assert "closePosition" not in fallback
@@ -411,9 +441,14 @@ def test_explicit_stop_rejection_allows_quantity_fallback():
 
 def test_ambiguous_stop_failure_never_uses_fallback():
     exchange, client = adapter()
-    client.futures_create_order.side_effect = [dict(symbol="BTCUSDT", orderId=1), Timeout()]
+    def create(**args):
+        if args["type"] == "STOP_MARKET":
+            raise Timeout()
+        return protection_response(args, 1, "tp")
+
+    client.futures_create_order.side_effect = create
     with pytest.raises(ExchangeError):
-        exchange.protect(parse_signal("long BTCUSDT entry CMP"), D(1), D(101), D(99))
+        submit_protection(exchange)
     assert client.futures_create_order.call_count == 2
 
 
@@ -468,9 +503,11 @@ def test_invalid_entry_acknowledgement_is_ambiguous_and_never_replayed(response)
 ])
 def test_invalid_stop_acknowledgement_is_ambiguous_and_never_uses_fallback(response):
     exchange, client = adapter()
-    client.futures_create_order.side_effect = [dict(symbol="BTCUSDT", orderId=1), response]
+    client.futures_create_order.side_effect = (
+        lambda **args: protection_response(args, 1, "tp") if args["type"] == "LIMIT" else response
+    )
     with pytest.raises(ExchangeError) as caught:
-        exchange.protect(parse_signal("long BTCUSDT entry CMP"), D(1), D(101), D(99))
+        submit_protection(exchange)
     assert type(caught.value) is ExchangeError
     assert client.futures_create_order.call_count == 2
 
