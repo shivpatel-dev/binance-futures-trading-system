@@ -82,10 +82,12 @@ def owned_order_snapshot(status, executed_qty, **fields):
                           type="MARKET", **fields)
 
 
-def submit_protection(exchange, *, dual=False, acknowledge=lambda identity: None, register=ProtectionSubmission):
+def submit_protection(exchange, *, dual=False, acknowledge=lambda identity: None, register=ProtectionSubmission,
+                      record_outcome=lambda family, outcome: None):
     intent = EntryIntent(parse_signal("long BTCUSDT entry CMP"), "test-entry", "1.000", "LONG" if dual else "BOTH")
     exchange.protect(intent, D(1), D(101), D(99), register=register,
-                     acknowledge=lambda submission, result: acknowledge(result.identity), recheck_stop=lambda: D(1))
+                     acknowledge=lambda submission, result: acknowledge(result.identity), record_outcome=record_outcome,
+                     recheck_stop=lambda: D(1))
 
 
 @pytest.mark.parametrize("dual", [False, True], ids=["one-way", "hedge"])

@@ -10,7 +10,10 @@ from .exchange import (
     ExchangeError, OrderRejected, TERMINAL_ORDER_STATUSES, algo_trigger_evidence,
     protection_observation, remaining_quantity, stop_loss_covers, take_profit_covers,
 )
-from .models import ActiveOrder, EntryIntent, EntryMode, EntryState, ProtectionSubmission, ProtectionSubmissionState, Side
+from .models import (
+    ActiveOrder, EntryIntent, EntryMode, EntryState, ProtectionPlacementOutcome, ProtectionSubmission,
+    ProtectionSubmissionState, Side,
+)
 
 log = logging.getLogger(__name__)
 _ENTRY_LOOKUP_ATTEMPTS = 3
@@ -530,8 +533,13 @@ class TradingService:
             if quantity <= 0:
                 return False
             tp, sl = protection_prices(context.average, signal.side, self.config.tpsl_pct)
+
             def recheck_stop():
-                current = self._ownership_snapshot(context)
+                try:
+                    current = self._ownership_snapshot(context)
+                except ExchangeError:
+                    self.alert(f"[{signal.symbol}] Stop-loss eligibility recheck unavailable")
+                    return Decimal(0)
                 if current is None or current[0] <= 0:
                     return Decimal(0)
                 states = current[2]
@@ -541,15 +549,22 @@ class TradingService:
 
             states = snapshot[2]
             if ProtectionState.UNKNOWN not in states and ProtectionState.ABSENT in states:
+                outcomes = dict.fromkeys(("ordinary", "algo"), ProtectionPlacementOutcome.NOT_ATTEMPTED)
                 try:
                     self.exchange.protect(
                         context.intent, quantity, tp, sl,
                         place_tp=states[0] is ProtectionState.ABSENT, place_sl=states[1] is ProtectionState.ABSENT,
                         register=lambda intent: self._register_protection(context, intent),
                         acknowledge=lambda submission, observation: self._observe_protection(context, submission, observation),
+                        record_outcome=outcomes.__setitem__,
                         recheck_stop=recheck_stop,
                     )
+                except ExchangeError:
+                    if ProtectionPlacementOutcome.AMBIGUOUS not in outcomes.values():
+                        raise
                 finally:
+                    log.info("[%s] Protection placement (take-profit=%s, stop-loss=%s)", signal.symbol,
+                             outcomes["ordinary"].value, outcomes["algo"].value)
                     for submission in context.protection_submissions.values():
                         if (submission.state is ProtectionSubmissionState.UNRESOLVED
                                 and submission.observation is None and not submission.needs_query):
@@ -557,7 +572,11 @@ class TradingService:
                             intent = submission.intent
                             self.alert(f"[{signal.symbol}] Protection submission outcome unknown "
                                        f"({intent.family} {intent.client_id}); reservation retained")
-                snapshot = self._ownership_snapshot(context)
+                try:
+                    snapshot = self._ownership_snapshot(context)
+                except ExchangeError:
+                    self._report_protection(context, (ProtectionState.UNKNOWN, ProtectionState.UNKNOWN))
+                    return False
                 if snapshot is None or snapshot[0] <= 0:
                     return False
                 states = snapshot[2]

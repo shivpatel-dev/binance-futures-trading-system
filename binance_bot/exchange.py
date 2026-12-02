@@ -6,7 +6,10 @@ import threading
 import time
 from uuid import uuid4
 
-from .models import OrderIdentity, Position, ProtectionIntent, ProtectionObservation, ProtectionSubmissionState
+from .models import (
+    OrderIdentity, Position, ProtectionIntent, ProtectionObservation, ProtectionPlacementOutcome,
+    ProtectionSubmissionState,
+)
 
 
 TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
@@ -475,7 +478,7 @@ class BinanceExchange:
             if not isinstance(data, dict) or type(data.get("code")) is not int or data["code"] != 200:
                 raise ExchangeError(f"{method}: invalid cancellation acknowledgement")
 
-    def _submit_protection(self, intent, register, acknowledge):
+    def _submit_protection(self, intent, register, acknowledge, record_outcome):
         method = "futures_create_order"
         args = dict(symbol=intent.entry.signal.symbol, side=intent.side, type=intent.order_type)
         if intent.entry.position_side != "BOTH":
@@ -496,12 +499,18 @@ class BinanceExchange:
         if not callable(getattr(self.client, method)):
             raise TypeError("Protection submission SDK method is not callable")
         submission = register(intent)
+        outcome = ProtectionPlacementOutcome.AMBIGUOUS
         try:
             data = self._call(method, mutation=True, protection_submission=True, **args)
-        except OrderRejected:
+        except OrderRejected as error:
             submission.state = ProtectionSubmissionState.REJECTED
-            raise
-        acknowledge(submission, protection_observation(data, intent, method))
+            outcome = ProtectionPlacementOutcome.REJECTED
+            return error.code
+        else:
+            acknowledge(submission, protection_observation(data, intent, method))
+            outcome = ProtectionPlacementOutcome.ACKNOWLEDGED
+        finally:
+            record_outcome(intent.family, outcome)
 
     def protection_order(self, intent):
         if intent.family == "ordinary":
@@ -512,29 +521,29 @@ class BinanceExchange:
             data = self._call(method, clientAlgoId=intent.client_id)
         return protection_observation(data, intent, method)
 
-    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, recheck_stop,
+    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, record_outcome, recheck_stop,
                 place_tp=True, place_sl=True):
         if self.config.dry_run:
             raise ExchangeError("Exchange mutation blocked by DRY_RUN")
         filters = self.filters(intent.signal.symbol)
 
         def submit(family, price, submitted_quantity, working_type=None):
-            if Decimal(price) <= 0 or (submitted_quantity is not None and Decimal(submitted_quantity) <= 0):
-                raise ExchangeError("Invalid normalized protection price or quantity before submission")
+            values = [Decimal(price)]
+            if submitted_quantity is not None:
+                values.append(Decimal(submitted_quantity))
+            if any(not value.is_finite() or value <= 0 for value in values):
+                record_outcome(family, ProtectionPlacementOutcome.PRE_SUBMISSION_FAILURE)
+                return None
             protection = ProtectionIntent(intent, family, f"bfts{uuid4().hex}", price,
                                           submitted_quantity, working_type)
-            self._submit_protection(protection, register, acknowledge)
+            return self._submit_protection(protection, register, acknowledge, record_outcome)
 
         if place_tp:
             submit("ordinary", filters.price(tp), filters.quantity(quantity))
         if not place_sl or (place_tp and recheck_stop() <= 0):
             return
         trigger = filters.price(sl)
-        try:
-            submit("algo", trigger, None, self.config.working_type)
-        except OrderRejected as error:
-            if error.code not in _STOP_FALLBACK_CODES:
-                raise
+        if submit("algo", trigger, None, self.config.working_type) in _STOP_FALLBACK_CODES:
             quantity = recheck_stop()
             if quantity > 0:
                 submit("algo", trigger, filters.quantity(quantity), self.config.working_type)
