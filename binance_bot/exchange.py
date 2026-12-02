@@ -12,6 +12,9 @@ TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED
 _ORDER_STATUSES = TERMINAL_ORDER_STATUSES | {"NEW", "PARTIALLY_FILLED"}
 _POSITION_SIDES = ("BOTH", "LONG", "SHORT")
 _DECIMAL_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
+# Documented new-order rejections. A duplicate client ID or transport/server
+# error can leave an order under this identity and is deliberately excluded.
+_ENTRY_REJECTION_CODES = {-1102, -1106, -1121, -2010, -2019, -4131}
 
 
 class ExchangeError(RuntimeError):
@@ -75,6 +78,18 @@ def _validate_order_snapshot(data, operation):
         raise ExchangeError(f"{operation}: inconsistent order quantities")
     if average < 0 or quote < 0 or (executed == 0 and (average != 0 or quote != 0)):
         raise ExchangeError(f"{operation}: inconsistent fill price or quote")
+    return original
+
+
+def _validate_entry_snapshot(data, intent, operation):
+    original = _validate_order_snapshot(data, operation)
+    if data.get("clientOrderId") != intent.client_order_id:
+        raise ExchangeError(f"{operation}: mismatched response clientOrderId")
+    if (data.get("side") != intent.side or data.get("positionSide") != intent.position_side
+            or data.get("type") != "MARKET" or data.get("origType", "MARKET") != "MARKET"
+            or data.get("reduceOnly", False) is not False or data.get("closePosition", False) is not False
+            or original != Decimal(intent.quantity)):
+        raise ExchangeError(f"{operation}: response does not match entry intent")
 
 
 def _validate_open_order(data, operation):
@@ -125,7 +140,7 @@ class BinanceExchange:
         self._request_lock = threading.Lock()
         self._websocket = None
 
-    def _call(self, method, *, mutation=False, **kwargs):
+    def _call(self, method, *, mutation=False, entry_submission=False, **kwargs):
         from binance.exceptions import BinanceAPIException, BinanceOrderException, BinanceRequestException
         from requests.exceptions import ConnectionError, Timeout
 
@@ -146,7 +161,10 @@ class BinanceExchange:
             # Never blindly replay writes after ambiguous network/timeout results.
             return retry_call(request, retryable=retryable, attempts=1 if mutation else 3)
         except BinanceAPIException as error:
-            if mutation and error.code in {-1106, -4136}:
+            if entry_submission:
+                if error.status_code == 400 and error.code in _ENTRY_REJECTION_CODES:
+                    raise OrderRejected(error.code) from None
+            elif mutation and error.code in {-1106, -4136}:
                 raise OrderRejected(error.code) from None
             raise ExchangeError(f"{method} failed ({type(error).__name__})") from None
         except (BinanceOrderException, BinanceRequestException, ConnectionError, Timeout) as error:
@@ -193,16 +211,16 @@ class BinanceExchange:
             raise ExchangeError("Invalid mark price")
         return price
 
-    def dual_side(self):
+    def dual_side(self, *, refresh=False):
         with self._cache_lock:
-            if self._dual is None:
+            if refresh or self._dual is None:
                 data = self._call("futures_get_position_mode")
                 if not isinstance(data, dict) or not isinstance(data.get("dualSidePosition"), bool):
                     raise ExchangeError("Unknown position mode")
                 self._dual = data["dualSidePosition"]
             return self._dual
 
-    def position(self, symbol):
+    def position(self, symbol, *, dual=None):
         # V2 returns explicit zero rows; V3 omits inactive positions. Missing rows
         # remain unknown rather than being guessed flat.
         rows = self._call("futures_position_information", symbol=symbol, version=2)
@@ -215,7 +233,9 @@ class BinanceExchange:
             if side in sides:
                 raise ExchangeError("Position: duplicate positionSide")
             sides[side] = _remote_decimal(row, "positionAmt", "Position")
-        if self.dual_side():
+        if dual is None:
+            dual = self.dual_side()
+        if dual:
             if sides.keys() != {"LONG", "SHORT"}:
                 raise ExchangeError("Position: invalid hedge position sides")
             if sides["LONG"] < 0 or sides["SHORT"] > 0:
@@ -258,17 +278,29 @@ class BinanceExchange:
             raise ExchangeError(f"{method}: mismatched response orderId")
         return data
 
-    def entry(self, signal, quantity):
-        args = dict(symbol=signal.symbol, side="BUY" if signal.side == Side.LONG else "SELL",
-                    type="MARKET", quantity=self.filters(signal.symbol).quantity(quantity))
-        if self.dual_side():
-            args["positionSide"] = signal.side.value
-        return self._order_call("futures_create_order", mutation=True, **args)
+    def entry(self, intent):
+        method = "futures_create_order"
+        args = dict(side=intent.side, type="MARKET", quantity=intent.quantity,
+                    newClientOrderId=intent.client_order_id)
+        if intent.position_side != "BOTH":
+            args["positionSide"] = intent.position_side
+        data = self._order_call(method, symbol=intent.signal.symbol, mutation=True, entry_submission=True, **args)
+        _validate_entry_snapshot(data, intent, method)
+        return data
 
-    def order(self, symbol, order_id):
+    def order(self, symbol, order_id, *, intent=None):
         method = "futures_get_order"
         data = self._order_call(method, symbol=symbol, orderId=order_id)
-        _validate_order_snapshot(data, method)
+        if intent is None:
+            _validate_order_snapshot(data, method)
+        else:
+            _validate_entry_snapshot(data, intent, method)
+        return data
+
+    def entry_order(self, intent):
+        method = "futures_get_order"
+        data = self._order_call(method, symbol=intent.signal.symbol, origClientOrderId=intent.client_order_id)
+        _validate_entry_snapshot(data, intent, method)
         return data
 
     def cancel_order(self, symbol, order_id):

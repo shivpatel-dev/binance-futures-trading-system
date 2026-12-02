@@ -3,11 +3,14 @@ from decimal import Decimal
 import logging
 import threading
 import time
+from uuid import uuid4
 
-from .exchange import ExchangeError, TERMINAL_ORDER_STATUSES
-from .models import ActiveOrder, EntryMode, Side
+from .exchange import ExchangeError, OrderRejected, TERMINAL_ORDER_STATUSES
+from .models import ActiveOrder, EntryIntent, EntryMode, EntryState, Side
 
 log = logging.getLogger(__name__)
+_ENTRY_LOOKUP_ATTEMPTS = 3
+_ENTRY_LOOKUP_INTERVAL = 5
 
 
 def protection_prices(average: Decimal, side: Side, percent: Decimal):
@@ -26,8 +29,9 @@ class TradingService:
         self.wake = threading.Event()
         self._lock = threading.RLock()
         self._symbol_locks = {}
+        # This service uses one exchange client bound to one account and environment.
+        # Within that scope each symbol has at most one ordinary entry lifecycle.
         self._active = {}
-        self._touched = set()
 
     def _symbol_lock(self, symbol):
         with self._lock:
@@ -48,9 +52,10 @@ class TradingService:
         if self.stop.is_set():
             return None
         with self._lock:
-            if any(ctx.signal.symbol == signal.symbol and ctx.filled == 0 for ctx in self._active.values()):
-                self.alert(f"[{signal.symbol}] Entry still awaiting confirmation; skipped")
-                return None
+            owned = signal.symbol in self._active
+        if owned:
+            self.alert(f"[{signal.symbol}] Symbol already reserved; entry skipped")
+            return None
         filters = self.exchange.filters(signal.symbol)
         deadline = self.clock() + self.config.order_lifetime_sec
         next_wait_alert = None
@@ -76,16 +81,53 @@ class TradingService:
             return tp, sl
         if self.stop.is_set():
             return None
-        self.exchange.leverage(signal.symbol, self.config.default_leverage)
-        result = self.exchange.entry(signal, quantity)
-        context = ActiveOrder(signal, result["orderId"])
+        try:
+            dual = self.exchange.dual_side(refresh=True)
+            if not self.exchange.position(signal.symbol, dual=dual).flat or self.exchange.open_orders(signal.symbol):
+                self.alert(f"[{signal.symbol}] Existing exposure or open orders; entry skipped")
+                return None
+        except ExchangeError:
+            self.alert(f"[{signal.symbol}] Admission snapshots unavailable; entry skipped")
+            return None
+        if self.stop.is_set():
+            return None
+        intent = EntryIntent(signal, f"bfts{uuid4().hex}", filters.quantity(quantity),
+                             signal.side.value if dual else "BOTH")
+        context = ActiveOrder(signal, None, intent=intent, entry_state=EntryState.RESERVED)
         with self._lock:
-            self._active[context.order_id] = context
-            self._touched.add(signal.symbol)
+            self._active[signal.symbol] = context
+        try:
+            self.exchange.leverage(signal.symbol, self.config.default_leverage)
+            if self.stop.is_set():
+                return None
+            # From this point even an unexpected exception can follow an entry write.
+            context.entry_state = EntryState.UNCERTAIN
+        finally:
+            if context.entry_state == EntryState.RESERVED:
+                with self._lock:
+                    del self._active[signal.symbol]
+
+        try:
+            result = self.exchange.entry(intent)
+            self._confirm_entry(context, result)
+        except OrderRejected:
+            context.entry_state = EntryState.NO_FILL
+            self.alert(f"[{signal.symbol}] Entry {intent.client_order_id} rejected")
+            self._try_cleanup(signal.symbol)
+            return None
+        except ExchangeError:
+            return context
+        finally:
+            if context.entry_state == EntryState.UNCERTAIN:
+                self.alert(f"[{signal.symbol}] Entry {intent.client_order_id} submission uncertain; monitor will reconcile")
+                self.wake.set()
+
         deadline = self.clock() + self.config.order_lifetime_sec
         while not self.stop.is_set() and self.clock() < deadline:
             try:
                 if self.reconcile(context):
+                    if context.entry_state == EntryState.NO_FILL:
+                        self._try_cleanup(signal.symbol)
                     return context
             except ExchangeError:
                 self.alert(f"[{signal.symbol}] Fill/protection query unavailable; retaining order context")
@@ -94,58 +136,95 @@ class TradingService:
         self.alert(f"[{signal.symbol}] Entry confirmation pending; monitor will reconcile")
         return context
 
+    def _confirm_entry(self, context, order):
+        context.order_id = order["orderId"]
+        context.entry_state = EntryState.CONFIRMED
+
+    def _reconcile_uncertain_entry(self, context):
+        if context.lookup_attempts >= _ENTRY_LOOKUP_ATTEMPTS or self.clock() < context.next_lookup_at:
+            return
+        context.lookup_attempts += 1
+        try:
+            order = self.exchange.entry_order(context.intent)
+        except ExchangeError:
+            context.next_lookup_at = self.clock() + _ENTRY_LOOKUP_INTERVAL
+            if context.lookup_attempts == _ENTRY_LOOKUP_ATTEMPTS:
+                self.alert(f"[{context.signal.symbol}] Entry {context.intent.client_order_id} still unresolved; "
+                           "automatic lookups exhausted, operator reconciliation required")
+            return
+        self._confirm_entry(context, order)
+        self._reconcile_fill(context, order)
+
     def reconcile(self, context):
         """One serialized fill path for polling and websocket-triggered reconciliation."""
         symbol = context.signal.symbol
         with self._symbol_lock(symbol):
-            order = self.exchange.order(symbol, context.order_id)
-            quantity = Decimal(str(order["executedQty"]))
-            status = order["status"]
-            if quantity > 0 and status not in TERMINAL_ORDER_STATUSES:
-                self.exchange.cancel_order(symbol, context.order_id)
-                order = self.exchange.order(symbol, context.order_id)
-                confirmed_quantity = Decimal(str(order["executedQty"]))
-                if confirmed_quantity < quantity:
-                    raise ExchangeError("Order: executed quantity decreased after cancellation")
-                quantity = confirmed_quantity
-                status = order["status"]
-            if status not in TERMINAL_ORDER_STATUSES:
-                return False
-            if quantity <= 0:
-                with self._lock:
-                    self._active.pop(context.order_id, None)
-                self.alert(f"[{symbol}] Entry {status}, no fill")
+            if context.entry_state == EntryState.NO_FILL:
                 return True
-            average = Decimal(str(order.get("avgPrice", "0")))
-            if average <= 0:
-                quote = Decimal(str(order.get("cumQuote", "0")))
-                average = quote / quantity
-            if not average.is_finite() or average <= 0:
-                raise ExchangeError("Filled average is unavailable; refusing mark-price substitution")
-            context.average = average
-            # Query before any attachment, including after an ambiguous prior write.
-            self.ensure_protection(context, filled_quantity=quantity)
-            context.filled = quantity
-            context.protection_until = self.clock() + 600
-            self.alert(f"[{symbol}] Filled qty={quantity} average={average}")
+            if context.entry_state != EntryState.CONFIRMED:
+                return False
+            order = self.exchange.order(symbol, context.order_id, intent=context.intent)
+            return self._reconcile_fill(context, order)
+
+    def _reconcile_fill(self, context, order):
+        symbol = context.signal.symbol
+        quantity = Decimal(str(order["executedQty"]))
+        status = order["status"]
+        if quantity > 0 and status not in TERMINAL_ORDER_STATUSES:
+            self.exchange.cancel_order(symbol, context.order_id)
+            order = self.exchange.order(symbol, context.order_id, intent=context.intent)
+            confirmed_quantity = Decimal(str(order["executedQty"]))
+            if confirmed_quantity < quantity:
+                raise ExchangeError("Order: executed quantity decreased after cancellation")
+            quantity = confirmed_quantity
+            status = order["status"]
+        if status not in TERMINAL_ORDER_STATUSES:
+            return False
+        if quantity == 0:
+            context.entry_state = EntryState.NO_FILL
+            self.alert(f"[{symbol}] Entry {status}, no fill")
             return True
+        average = Decimal(str(order.get("avgPrice", "0")))
+        if average <= 0:
+            quote = Decimal(str(order.get("cumQuote", "0")))
+            average = quote / quantity
+        if not average.is_finite() or average <= 0:
+            raise ExchangeError("Filled average is unavailable; refusing mark-price substitution")
+        context.average = average
+        # Query before any attachment, including after an ambiguous prior write.
+        self.ensure_protection(context, filled_quantity=quantity)
+        context.filled = quantity
+        context.protection_until = self.clock() + 600
+        self.alert(f"[{symbol}] Filled qty={quantity} average={average}")
+        return True
 
     def cleanup_if_flat(self, symbol):
         if self.config.dry_run:
             return False
         with self._symbol_lock(symbol):
             with self._lock:
-                if any(ctx.signal.symbol == symbol and ctx.filled == 0 for ctx in self._active.values()):
-                    return False
-            snapshot = self.exchange.position(symbol)
-            if snapshot.flat:
-                self.exchange.cancel_all(symbol)
-                with self._lock:
-                    for key in [key for key, ctx in self._active.items() if ctx.signal.symbol == symbol]:
-                        del self._active[key]
-                    self._touched.discard(symbol)
-                return True
-            return False
+                context = self._active.get(symbol)
+            if context is None or context.entry_state in {EntryState.RESERVED, EntryState.UNCERTAIN}:
+                return False
+            if context.entry_state == EntryState.CONFIRMED and context.filled == 0:
+                return False
+            dual = self.exchange.dual_side(refresh=True)
+            if not self.exchange.position(symbol, dual=dual).flat:
+                return False
+            if self.exchange.open_orders(symbol):
+                if not context.cleanup_alerted:
+                    self.alert(f"[{symbol}] Flat with outstanding orders; ownership retained for operator review")
+                    context.cleanup_alerted = True
+                return False
+            with self._lock:
+                del self._active[symbol]
+            return True
+
+    def _try_cleanup(self, symbol):
+        try:
+            self.cleanup_if_flat(symbol)
+        except ExchangeError:
+            self.alert(f"[{symbol}] Cleanup deferred: exchange state unavailable")
 
     def ensure_protection(self, context, *, filled_quantity=None):
         if self.config.dry_run:
@@ -189,25 +268,26 @@ class TradingService:
     def monitor_once(self):
         with self._lock:
             contexts = list(self._active.values())
-            symbols = list(self._touched)
         for context in contexts:
             if self.stop.is_set():
                 return
-            try:
-                with self._symbol_lock(context.signal.symbol):
-                    if context.filled == 0:
-                        self.reconcile(context)
-                    elif self.clock() < context.protection_until:
-                        self.ensure_protection(context)
-            except ExchangeError:
-                self.alert(f"[{context.signal.symbol}] Monitor state unknown; no inferred cleanup")
-        for symbol in symbols:
-            if self.stop.is_set():
-                return
-            try:
-                self.cleanup_if_flat(symbol)
-            except ExchangeError:
-                self.alert(f"[{symbol}] Cleanup deferred: exchange state unavailable")
+            symbol = context.signal.symbol
+            with self._symbol_lock(symbol):
+                with self._lock:
+                    if self._active.get(symbol) is not context:
+                        continue
+                try:
+                    if context.entry_state == EntryState.UNCERTAIN:
+                        self._reconcile_uncertain_entry(context)
+                    elif context.entry_state == EntryState.CONFIRMED:
+                        if context.filled == 0:
+                            self.reconcile(context)
+                        elif self.clock() < context.protection_until:
+                            self.ensure_protection(context)
+                except ExchangeError:
+                    self.alert(f"[{symbol}] Monitor state unknown. Cleanup deferred")
+                    continue
+                self._try_cleanup(symbol)
 
     def monitor(self):
         while not self.stop.is_set():

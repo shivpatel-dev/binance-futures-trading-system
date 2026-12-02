@@ -37,10 +37,34 @@ class Position:
         return self.long if side == Side.LONG else self.short
 
 
+@dataclass(frozen=True)
+class EntryIntent:
+    signal: TradeSignal
+    client_order_id: str
+    quantity: str
+    position_side: str
+
+    @property
+    def side(self) -> str:
+        return "BUY" if self.signal.side == Side.LONG else "SELL"
+
+
+class EntryState(Enum):
+    RESERVED = "reserved"
+    UNCERTAIN = "uncertain"
+    CONFIRMED = "confirmed"
+    NO_FILL = "no_fill"
+
+
 @dataclass
 class ActiveOrder:
     signal: TradeSignal
-    order_id: int
+    order_id: int | None
     filled: Decimal = Decimal(0)
     average: Decimal = Decimal(0)
     protection_until: float = 0
+    intent: EntryIntent | None = None
+    entry_state: EntryState = EntryState.CONFIRMED
+    lookup_attempts: int = 0
+    next_lookup_at: float = 0
+    cleanup_alerted: bool = False
