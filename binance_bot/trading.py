@@ -1,11 +1,12 @@
 """Trading decisions and lifecycle, independent of Binance and Telegram clients."""
 from decimal import Decimal
+from enum import Enum
 import logging
 import threading
 import time
 from uuid import uuid4
 
-from .exchange import ExchangeError, OrderRejected, TERMINAL_ORDER_STATUSES
+from .exchange import ExchangeError, OrderRejected, TERMINAL_ORDER_STATUSES, stop_loss_covers, take_profit_covers
 from .models import ActiveOrder, EntryIntent, EntryMode, EntryState, Side
 
 log = logging.getLogger(__name__)
@@ -15,6 +16,13 @@ _ENTRY_RECONCILE_ATTEMPTS = 6
 _ENTRY_RECONCILE_INTERVAL = 5
 _ENTRY_CANCEL_ATTEMPTS = 2
 _ENTRY_CANCEL_INTERVAL = 5
+
+
+class ProtectionState(Enum):
+    VERIFIED = "verified"
+    ABSENT = "absent"
+    INADEQUATE = "inadequate"
+    UNKNOWN = "unknown"
 
 
 def protection_prices(average: Decimal, side: Side, percent: Decimal):
@@ -287,6 +295,8 @@ class TradingService:
                     self.alert(f"[{symbol}] Flat with outstanding orders; ownership retained for operator review")
                     context.cleanup_alerted = True
                 return False
+            if context.unknown_protection_family is not None or context.unresolved_protection:
+                return False
             with self._lock:
                 del self._active[symbol]
             return True
@@ -356,6 +366,45 @@ class TradingService:
             self._record_ownership_conflict(context, f"reused {identity.family} order identity {identity.order_id}")
             return
         context.protection_identities[key] = identity
+        context.unresolved_protection.add(identity)
+
+    def _record_unknown_protection_submission(self, context, family):
+        context.unknown_protection_family = family
+        leg = "take-profit" if family == "ordinary" else "stop-loss"
+        self.alert(f"[{context.signal.symbol}] Protection submission outcome unknown ({leg}); reservation retained")
+
+    def _protection_coverage(self, context, snapshot, tp, sl):
+        quantity, orders = snapshot
+        position_side = context.intent.position_side
+        states = []
+        for family in ("ordinary", "algo"):
+            candidates = [order for order in orders if order["identity"].family == family]
+            if len(candidates) > 1 or context.unknown_protection_family == family:
+                states.append(ProtectionState.UNKNOWN)
+                continue
+            state = ProtectionState.ABSENT
+            if candidates:
+                order = candidates[0]
+                identity = order["identity"]
+                try:
+                    if family == "ordinary":
+                        covers = take_profit_covers(order, tp, quantity, position_side)
+                    else:
+                        covers = stop_loss_covers(order, sl, quantity, position_side, self.config.working_type)
+                except ExchangeError:
+                    context.unresolved_protection.add(identity)
+                else:
+                    context.unresolved_protection.discard(identity)
+                    state = ProtectionState.VERIFIED if covers else ProtectionState.INADEQUATE
+            if any(identity.family == family for identity in context.unresolved_protection):
+                state = ProtectionState.UNKNOWN
+            states.append(state)
+        return tuple(states)
+
+    def _report_protection(self, context, states):
+        tp_state, sl_state = states
+        self.alert(f"[{context.signal.symbol}] Protection not confirmed "
+                   f"(take-profit={tp_state.value}, stop-loss={sl_state.value})")
 
     def ensure_protection(self, context):
         if self.config.dry_run:
@@ -370,38 +419,42 @@ class TradingService:
             snapshot = self._ownership_snapshot(context)
             if snapshot is None:
                 return False
-            quantity, orders = snapshot
+            quantity = snapshot[0]
             if quantity <= 0:
                 return False
             tp, sl = protection_prices(context.average, signal.side, self.config.tpsl_pct)
             filters = self.exchange.filters(signal.symbol)
+            expected_tp, expected_sl = Decimal(filters.price(tp)), Decimal(filters.price(sl))
 
-            def protection_presence(orders):
-                has_tp = any(order["type"] == "LIMIT" and filters.price(order["price"]) == filters.price(tp)
-                             for order in orders)
-                has_sl = any(order["type"] == "STOP_MARKET" for order in orders)
-                return has_tp, has_sl
+            def coverage(current):
+                return self._protection_coverage(context, current, expected_tp, expected_sl)
 
             def recheck_stop():
                 current = self._ownership_snapshot(context)
-                if current is None or protection_presence(current[1])[1]:
+                if current is None or current[0] <= 0:
+                    return Decimal(0)
+                states = coverage(current)
+                if ProtectionState.UNKNOWN in states or states[1] is not ProtectionState.ABSENT:
                     return Decimal(0)
                 return current[0]
 
-            has_tp, has_sl = protection_presence(orders)
-            if not (has_tp and has_sl):
+            states = coverage(snapshot)
+            if ProtectionState.UNKNOWN not in states and ProtectionState.ABSENT in states:
                 self.exchange.protect(
-                    context.intent, quantity, tp, sl, place_tp=not has_tp, place_sl=not has_sl,
+                    context.intent, quantity, tp, sl,
+                    place_tp=states[0] is ProtectionState.ABSENT, place_sl=states[1] is ProtectionState.ABSENT,
                     acknowledge=lambda identity: self._record_protection_identity(context, identity),
                     recheck_stop=recheck_stop,
+                    submission_unknown=lambda family: self._record_unknown_protection_submission(context, family),
                 )
                 snapshot = self._ownership_snapshot(context)
                 if snapshot is None or snapshot[0] <= 0:
                     return False
-                has_tp, has_sl = protection_presence(snapshot[1])
-            if not (has_tp and has_sl):
-                self.alert(f"[{signal.symbol}] Protection not confirmed")
-            return has_tp and has_sl
+                states = coverage(snapshot)
+            if states != (ProtectionState.VERIFIED, ProtectionState.VERIFIED):
+                self._report_protection(context, states)
+                return False
+            return True
 
     def on_user_update(self, message):
         # Websocket is a wakeup hint, never a second order-writing path.

@@ -3,6 +3,18 @@ from binance_bot.exchange import Filters
 from binance_bot.models import OrderIdentity, Position
 
 
+def protection_response(args, order_id, client_id):
+    fields = dict(symbol=args["symbol"], side=args["side"], positionSide=args.get("positionSide", "BOTH"),
+                  reduceOnly=args.get("reduceOnly", False), closePosition=args.get("closePosition", False))
+    if args["type"] == "LIMIT":
+        return dict(fields, orderId=order_id, clientOrderId=client_id, type="LIMIT", origType="LIMIT",
+                    price=args["price"], origQty=args["quantity"], executedQty="0", status="NEW",
+                    timeInForce=args["timeInForce"], goodTillDate=0)
+    return dict(fields, algoId=order_id, clientAlgoId=client_id, algoType="CONDITIONAL", orderType="STOP_MARKET",
+                algoStatus="NEW", triggerPrice=args["stopPrice"], workingType=args["workingType"],
+                priceProtect=False, quantity=args.get("quantity", "0"), actualOrderId="", triggerTime=0)
+
+
 class FakeExchange:
     def __init__(self):
         self.created, self.protections, self.cancellations = [], [], []
@@ -55,16 +67,23 @@ class FakeExchange:
     def cancel_all(self, symbol):
         self.cancellations.append(symbol)
 
-    def protect(self, intent, quantity, tp, sl, *, acknowledge, recheck_stop, place_tp=True, place_sl=True):
+    def protect(self, intent, quantity, tp, sl, *, acknowledge, recheck_stop, submission_unknown,
+                place_tp=True, place_sl=True):
         self.protections.append((quantity, tp, sl, place_tp, place_sl))
         side = "SELL" if intent.side == "BUY" else "BUY"
+        common = dict(symbol=intent.signal.symbol, side=side, positionSide=intent.position_side)
+        filters = self.filters(intent.signal.symbol)
         if place_tp:
             identity = OrderIdentity("ordinary", len(self.protections) + 1, f"tp-{len(self.protections)}")
-            self.orders.append(dict(type="LIMIT", side=side, positionSide=intent.position_side,
-                                    price=str(tp), identity=identity))
+            args = dict(common, type="LIMIT", timeInForce="GTC", price=filters.price(tp),
+                        quantity=filters.quantity(quantity), reduceOnly=intent.position_side == "BOTH")
+            self.orders.append(dict(protection_response(args, identity.order_id, identity.client_id),
+                                    identity=identity))
             acknowledge(identity)
         if place_sl and (not place_tp or recheck_stop() > 0):
             identity = OrderIdentity("algo", len(self.protections) + 1, f"sl-{len(self.protections)}")
-            self.orders.append(dict(type="STOP_MARKET", side=side, positionSide=intent.position_side,
-                                    stopPrice=str(sl), identity=identity))
+            args = dict(common, type="STOP_MARKET", stopPrice=filters.price(sl), workingType="MARK_PRICE",
+                        closePosition=True)
+            self.orders.append(dict(protection_response(args, identity.order_id, identity.client_id),
+                                    type="STOP_MARKET", identity=identity))
             acknowledge(identity)

@@ -68,7 +68,7 @@ When entry reconciliation escalates, use the logged symbol and client ID, and th
 - A quantity-based write uses the currently attributable exposure. A close-position stop can act on the full applicable position when triggered, so the service requires that the entire observed exposure on that leg be attributable. It rechecks mode, exposure, and open orders between take-profit and stop placement and before the existing quantity fallback on an explicit incompatible-parameter rejection. Ambiguous protection writes have no new identity-recovery mechanism in this change. [New Algo Order](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order)
 - The service reports the first ownership conflict with the symbol, entry identity, and reason. It retains the reservation, entry evidence, acknowledged protection identities, and conflict despite later flat or apparently normal snapshots. Other symbols continue through their own lifecycles. The operator must reconcile positions and both order families in the intended account and environment before resuming activity for that symbol. There is no in-process conflict override. Restart discards the conflict along with the evidence, so reconcile before resuming signal processing after restart.
 
-Protection presence checks use attributed orders and the existing take-profit price and stop-type checks. Full verification of effective remaining quantity, trigger configuration, or coverage is follow-up work. Aggregate snapshots cannot establish the origin of every position unit or reveal external changes between observations. The per-symbol lock serializes local decisions while external account activity can still occur between reads, between a read and a write, or before a close-position stop triggers.
+Protection verification checks both acknowledged order contracts and their coverage of current attributable exposure. Aggregate snapshots cannot establish the origin of every position unit or reveal external changes between observations. The per-symbol lock serializes local decisions while external account activity can still occur between reads, between a read and a write, or before a close-position stop triggers. [Protection order verification](PROTECTION_VERIFICATION.md)
 
 ## Representative decisions
 
@@ -97,7 +97,7 @@ Current tracking is in memory, and process restart discards it. An empty local m
 
 ## Implications for follow-up work
 
-Subsequent protection work must verify effective coverage against the attributed exposure and reconcile ambiguous protection submissions. Subsequent cleanup must act only on verified owned orders in the correct order family and enforce the release conditions above. Persistent recovery requires a separate design.
+Subsequent protection work must reconcile ambiguous protection submissions and review the lifetime of protection monitoring. Subsequent cleanup must act only on verified owned orders in the correct order family and enforce the release conditions above. Persistent recovery requires a separate design.
 
 ## Exchange snapshot references
 

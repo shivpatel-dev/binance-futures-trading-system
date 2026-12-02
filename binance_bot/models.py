@@ -86,3 +86,5 @@ class ActiveOrder:
     remaining_exposure: Decimal | None = None
     ownership_conflict: str | None = None
     protection_identities: dict[tuple[str, int], OrderIdentity] = field(default_factory=dict)
+    unresolved_protection: set[OrderIdentity] = field(default_factory=set)
+    unknown_protection_family: str | None = None
