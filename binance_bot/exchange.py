@@ -303,8 +303,14 @@ class BinanceExchange:
         _validate_entry_snapshot(data, intent, method)
         return data
 
-    def cancel_order(self, symbol, order_id):
-        return self._order_call("futures_cancel_order", mutation=True, symbol=symbol, orderId=order_id)
+    def cancel_order(self, symbol, order_id, *, intent=None):
+        method = "futures_cancel_order"
+        data = self._order_call(method, mutation=True, symbol=symbol, orderId=order_id)
+        if intent is None:
+            _validate_order_snapshot(data, method)
+        else:
+            _validate_entry_snapshot(data, intent, method)
+        return data
 
     def cancel_all(self, symbol):
         for method in ("futures_cancel_all_open_orders", "futures_cancel_all_algo_open_orders"):
