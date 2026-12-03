@@ -1,7 +1,7 @@
 """Explicit startup/shutdown; --check-config validates without external clients."""
 import argparse
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 import threading
 from .config import Config
@@ -14,7 +14,7 @@ log = logging.getLogger(__name__)
 
 async def _finish_before_cancel(operation):
     """Keep owned operations alive if the runtime task is cancelled."""
-    task = asyncio.create_task(operation)
+    task = asyncio.ensure_future(operation)
     cancelled = False
     while not task.done():
         try:
@@ -36,6 +36,10 @@ async def run(config):
                                       requests_params={"timeout": 10}), config)
     loop = asyncio.get_running_loop()
     client = workers = service = pipeline = monitor = stream = None
+    telegram_wait = None
+    telegram_stop_requested = False
+    monitor_failure = Future()
+    monitor_failure_message = "Protection monitor initialization failed"
 
     def report_failure(future):
         if not future.cancelled() and future.exception() is not None:
@@ -46,10 +50,16 @@ async def run(config):
         workers.submit(service.execute, signal).add_done_callback(report_failure)
 
     def begin_shutdown():
-        was_ready = pipeline is not None and pipeline.close_admission()
+        if pipeline is not None:
+            pipeline.close_admission()
         if service is not None and service.shutdown():
             workers.shutdown(wait=False, cancel_futures=True)
-        return was_ready
+
+    def stop_telegram_wait():
+        nonlocal telegram_stop_requested
+        if telegram_wait is not None and not telegram_stop_requested and not telegram_wait.done():
+            telegram_stop_requested = True
+            telegram_wait.cancel()
 
     async def finish_shutdown():
         try:
@@ -57,12 +67,15 @@ async def run(config):
                 await client.disconnect()
         finally:
             try:
-                if workers is not None:
-                    await asyncio.to_thread(workers.shutdown, wait=True, cancel_futures=True)
-                if monitor is not None:
-                    await asyncio.to_thread(monitor.join)
-                if pipeline is not None:
-                    await asyncio.to_thread(pipeline.wait_for_idle)
+                try:
+                    if workers is not None:
+                        await asyncio.to_thread(workers.shutdown, wait=True, cancel_futures=True)
+                finally:
+                    # Join the monitor even if worker shutdown failed.
+                    if monitor is not None:
+                        await asyncio.to_thread(monitor.join)
+                    if pipeline is not None:
+                        await asyncio.to_thread(pipeline.wait_for_idle)
                 if service is not None:
                     await asyncio.to_thread(service.reconcile_shutdown)
             finally:
@@ -91,32 +104,44 @@ async def run(config):
         if not config.dry_run:
             monitor_started = loop.create_future()
 
-            def finish_monitor_start(error=None):
+            def finish_monitor_start(ready):
                 if not monitor_started.done():
-                    monitor_started.set_result(error)
+                    monitor_started.set_result(ready)
+
+            def stop_for_monitor_failure():
+                finish_monitor_start(False)
+                stop_telegram_wait()
 
             def monitor_runtime():
                 try:
-                    service.monitor(lambda: loop.call_soon_threadsafe(finish_monitor_start))
-                    if not service.stop.is_set():
-                        raise RuntimeError("Protection monitor exited unexpectedly")
-                except Exception as error:
-                    was_ready = begin_shutdown()
-                    error_type = type(error).__name__
-                    loop.call_soon_threadsafe(finish_monitor_start, error_type)
-                    log.error("Protection monitor failed (%s)", error_type)
+                    service.monitor(lambda: loop.call_soon_threadsafe(finish_monitor_start, True))
+                except BaseException as error:
+                    reason = type(error).__name__
+                else:
+                    if service.stop.is_set():
+                        return
+                    reason = "unexpected exit"
+
+                # The monitor thread publishes once, independently of readiness and shutdown.
+                monitor_failure.set_result(reason)
+                try:
+                    begin_shutdown()
                     notifier("Protection monitor failed; stopping runtime, inspect existing positions")
-                    if was_ready:
-                        asyncio.run_coroutine_threadsafe(client.disconnect(), loop)
+                except Exception as error:
+                    log.error("Protection monitor shutdown request failed (%s)", type(error).__name__)
+                finally:
+                    log.error("Protection monitor failed (%s)", reason)
+                    loop.call_soon_threadsafe(stop_for_monitor_failure)
 
             monitor_thread = threading.Thread(target=monitor_runtime, name="protection-monitor")
             monitor_thread.start()
             monitor = monitor_thread
-            error = await monitor_started
-            if error is not None:
-                raise RuntimeError(f"Protection monitor initialization failed ({error})")
+            if not await monitor_started:
+                return  # The recorded startup failure is raised after teardown.
+            monitor_failure_message = "Protection monitor unavailable during startup"
         if not pipeline.open_admission():
             raise RuntimeError("Protection monitor unavailable during startup")
+        monitor_failure_message = "Protection monitor failed"
         if not config.dry_run:
             if config.websocket_enabled:
                 log.info("Protection monitoring uses REST polling while awaiting user-data websocket updates")
@@ -124,12 +149,30 @@ async def run(config):
             else:
                 log.info("User-data websocket disabled; protection monitoring uses REST polling only")
         log.info("Started testnet=%s dry_run=%s", config.binance_testnet, config.dry_run)
-        await client.run_until_disconnected()
+        telegram_wait = asyncio.ensure_future(client.run_until_disconnected())
+        try:
+            # Route runtime and monitor cancellation through one stop request so
+            # Telethon can finish the disconnect it awaits while unwinding.
+            await asyncio.shield(telegram_wait)
+        except asyncio.CancelledError:
+            stop_telegram_wait()
+            await _finish_before_cancel(telegram_wait)
+            raise
     finally:
-        begin_shutdown()
-        if stream is not None:
-            stream.cancel()
-        await _finish_before_cancel(finish_shutdown())
+        try:
+            try:
+                begin_shutdown()
+            finally:
+                if stream is not None:
+                    stream.cancel()
+                await _finish_before_cancel(finish_shutdown())
+        except Exception as error:
+            if monitor_failure.done():
+                log.error("Runtime shutdown failed (%s)", type(error).__name__)
+            raise
+        finally:
+            if monitor_failure.done():
+                raise RuntimeError(f"{monitor_failure_message} ({monitor_failure.result()})") from None
 
 
 def main():
