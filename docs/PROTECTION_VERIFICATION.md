@@ -40,6 +40,8 @@ Both expiry states retain the reservation and entry and submission evidence. Exi
 
 Monitoring state, reservations, observations, and retry budgets are process-local. Restart discards them. Reconcile unresolved symbols before resuming signal processing after a restart. [Issue #23](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/23)
 
+During orderly shutdown, in-flight work and the final reconciliation pass may still attach or verify protection for eligible confirmed fills. The checks use the original repair deadline and remaining reconciliation budgets. Shutdown stops new cleanup cancellations at the SDK request boundary. An authorized cancellation retains its response and follow-up checks. Local handoff records describe the last observed coverage and retain unresolved protection identities for the operator. [Shutdown and operator handoff](../README.md#shutdown-and-operator-handoff)
+
 ## Placement outcomes
 
 The placement log records independent outcomes for take-profit and stop-loss on each pass. A leg can be unattempted, fail a local check before submission, receive a definitive rejection or a validated acknowledgement, or have an ambiguous submission. Each submitted order retains its intent and any validated acknowledgement within the entry lifecycle, including when the other leg fails. A quantity fallback has its own submission record. Coverage still requires a fresh position and open-order observation after handled placement outcomes. For example, a rejected take-profit can be absent while a stop verifies, leaving overall protection unconfirmed.

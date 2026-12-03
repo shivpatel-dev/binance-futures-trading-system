@@ -6,7 +6,7 @@ import sys
 from threading import Event
 from types import SimpleNamespace
 import pytest
-from unittest.mock import Mock, AsyncMock
+from unittest.mock import Mock, AsyncMock, call
 
 from binance_bot.config import Config
 from binance_bot.app import run
@@ -236,7 +236,9 @@ def test_startup_failure_keeps_admission_closed_and_cleans_up(monkeypatch, runti
     asyncio.run(scenario())
     execute.assert_not_called()
     workers.submit.assert_not_called()
-    workers.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+    assert workers.shutdown.call_args_list == [
+        call(wait=False, cancel_futures=True), call(wait=True, cancel_futures=True),
+    ]
     clients.telegram.run_until_disconnected.assert_not_awaited()
     clients.telegram.disconnect.assert_awaited_once()
     clients.rest.close_connection.assert_called_once()

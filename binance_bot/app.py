@@ -12,6 +12,21 @@ from .trading import TradingService
 log = logging.getLogger(__name__)
 
 
+async def _finish_before_cancel(operation):
+    """Keep owned operations alive if the runtime task is cancelled."""
+    task = asyncio.create_task(operation)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
+
+
 async def run(config):
     from binance.client import Client
     from telethon import TelegramClient
@@ -30,6 +45,33 @@ async def run(config):
     def dispatch(signal):
         workers.submit(service.execute, signal).add_done_callback(report_failure)
 
+    def begin_shutdown():
+        was_ready = pipeline is not None and pipeline.close_admission()
+        if service is not None and service.shutdown():
+            workers.shutdown(wait=False, cancel_futures=True)
+        return was_ready
+
+    async def finish_shutdown():
+        try:
+            if client is not None:
+                await client.disconnect()
+        finally:
+            try:
+                if workers is not None:
+                    await asyncio.to_thread(workers.shutdown, wait=True, cancel_futures=True)
+                if monitor is not None:
+                    await asyncio.to_thread(monitor.join)
+                if pipeline is not None:
+                    await asyncio.to_thread(pipeline.wait_for_idle)
+                if service is not None:
+                    await asyncio.to_thread(service.reconcile_shutdown)
+            finally:
+                try:
+                    if stream is not None:
+                        await asyncio.gather(stream, return_exceptions=True)
+                finally:
+                    await asyncio.to_thread(exchange.close)
+
     try:
         client = TelegramClient(config.telegram_session, config.telegram_api_id, config.telegram_api_hash)
         workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="trading")
@@ -39,12 +81,12 @@ async def run(config):
         channel = await client.get_entity(config.telegram_channel_id)
         pipeline = MessagePipeline(config, exchange.symbols, dispatch, notifier, initially_ready=False)
         register_handlers(client, pipeline, channel)
-        await asyncio.to_thread(exchange.dual_side)
+        await _finish_before_cancel(asyncio.to_thread(exchange.dual_side))
         for symbol in config.probe_symbols.split(","):
             symbol = symbol.strip().upper()
             if symbol:
-                available = symbol in await asyncio.to_thread(exchange.symbols)
-                price = await asyncio.to_thread(exchange.mark_price, symbol) if available else None
+                available = symbol in await _finish_before_cancel(asyncio.to_thread(exchange.symbols))
+                price = await _finish_before_cancel(asyncio.to_thread(exchange.mark_price, symbol)) if available else None
                 log.info("Probe %s available=%s mark=%s", symbol, available, price)
         if not config.dry_run:
             monitor_started = loop.create_future()
@@ -59,8 +101,7 @@ async def run(config):
                     if not service.stop.is_set():
                         raise RuntimeError("Protection monitor exited unexpectedly")
                 except Exception as error:
-                    was_ready = pipeline.close_admission()
-                    service.shutdown()
+                    was_ready = begin_shutdown()
                     error_type = type(error).__name__
                     loop.call_soon_threadsafe(finish_monitor_start, error_type)
                     log.error("Protection monitor failed (%s)", error_type)
@@ -85,27 +126,10 @@ async def run(config):
         log.info("Started testnet=%s dry_run=%s", config.binance_testnet, config.dry_run)
         await client.run_until_disconnected()
     finally:
-        if pipeline is not None:
-            pipeline.close_admission()
-        if service is not None:
-            service.shutdown()
+        begin_shutdown()
         if stream is not None:
             stream.cancel()
-        try:
-            if client is not None:
-                await client.disconnect()
-        finally:
-            try:
-                if workers is not None:
-                    await asyncio.to_thread(workers.shutdown, wait=True, cancel_futures=True)
-                if monitor is not None:
-                    await asyncio.to_thread(monitor.join)
-            finally:
-                try:
-                    if stream is not None:
-                        await asyncio.gather(stream, return_exceptions=True)
-                finally:
-                    await asyncio.to_thread(exchange.close)
+        await _finish_before_cancel(finish_shutdown())
 
 
 def main():

@@ -39,6 +39,10 @@ class OrderRejected(ExchangeError):
         super().__init__(f"Order rejected (code {code})")
 
 
+class MutationPrevented(RuntimeError):
+    """Local authorization was denied before invoking the SDK."""
+
+
 def retry_call(operation, *, retryable, attempts=3, backoff=0.6, sleep=None):
     sleep = sleep or time.sleep
     for attempt in range(attempts):
@@ -348,9 +352,12 @@ class BinanceExchange:
         def request():
             # The synchronous SDK stores and reads its response on the shared client.
             with self._request_lock:
+                operation = getattr(self.client, method)
+                if not callable(operation):
+                    raise TypeError("Exchange SDK operation is not callable")
                 if before_request is not None and not before_request():
-                    return None
-                return getattr(self.client, method)(**kwargs)
+                    raise MutationPrevented("Exchange mutation prevented before SDK invocation")
+                return operation(**kwargs)
 
         try:
             # Never blindly replay writes after ambiguous network/timeout results.
@@ -470,9 +477,9 @@ class BinanceExchange:
                 result.append(dict(row, identity=identity))
         return result
 
-    def leverage(self, symbol, leverage):
+    def leverage(self, symbol, leverage, *, authorize=None):
         method = "futures_change_leverage"
-        data = self._call(method, mutation=True, symbol=symbol, leverage=leverage)
+        data = self._call(method, mutation=True, before_request=authorize, symbol=symbol, leverage=leverage)
         _require_symbol(data, symbol, method)
         actual = data.get("leverage")
         if type(actual) is not int or str(actual) != str(leverage):
@@ -489,13 +496,14 @@ class BinanceExchange:
             raise ExchangeError(f"{method}: mismatched response orderId")
         return data
 
-    def entry(self, intent):
+    def entry(self, intent, *, authorize=None):
         method = "futures_create_order"
         args = dict(side=intent.side, type="MARKET", quantity=intent.quantity,
                     newClientOrderId=intent.client_order_id)
         if intent.position_side != "BOTH":
             args["positionSide"] = intent.position_side
-        data = self._order_call(method, symbol=intent.signal.symbol, mutation=True, entry_submission=True, **args)
+        data = self._order_call(method, symbol=intent.signal.symbol, mutation=True, entry_submission=True,
+                                before_request=authorize, **args)
         _validate_entry_snapshot(data, intent, method)
         return data
 
@@ -514,16 +522,16 @@ class BinanceExchange:
         _validate_entry_snapshot(data, intent, method)
         return data
 
-    def cancel_order(self, symbol, order_id, *, intent=None):
+    def cancel_order(self, symbol, order_id, *, intent=None, authorize=None):
         method = "futures_cancel_order"
-        data = self._order_call(method, mutation=True, symbol=symbol, orderId=order_id)
+        data = self._order_call(method, mutation=True, before_request=authorize, symbol=symbol, orderId=order_id)
         if intent is None:
             _validate_order_snapshot(data, method)
         else:
             _validate_entry_snapshot(data, intent, method)
         return data
 
-    def cancel_protection(self, intent, identity) -> ProtectionCancellationResponse:
+    def cancel_protection(self, intent, identity, *, authorize=None) -> ProtectionCancellationResponse:
         """Cancel an owned order and classify acknowledgement and evidence independently."""
         if (identity.family != intent.family or identity.client_id != intent.client_id
                 or type(identity.order_id) is not int or identity.order_id <= 0):
@@ -531,7 +539,8 @@ class BinanceExchange:
         symbol = intent.entry.signal.symbol
         if intent.family == "ordinary":
             method = "futures_cancel_order"
-            data = self._call(method, mutation=True, symbol=symbol, orderId=identity.order_id)
+            data = self._call(method, mutation=True, before_request=authorize, symbol=symbol,
+                              orderId=identity.order_id)
             observation = protection_observation(data, intent, method)
             if (observation.identity != identity
                     or data.get("origClientOrderId", identity.client_id) != identity.client_id
@@ -542,7 +551,7 @@ class BinanceExchange:
         method = "futures_cancel_algo_order"
         # The documented algo cancel has no symbol parameter. Its numeric ID
         # is scoped to a symbol, so send the original application client ID.
-        data = self._call(method, mutation=True, clientAlgoId=identity.client_id)
+        data = self._call(method, mutation=True, before_request=authorize, clientAlgoId=identity.client_id)
         return _algo_cancellation_response(data, intent, identity, method)
 
     def _submit_protection(self, intent, register, acknowledge, record_outcome, can_submit):
@@ -563,8 +572,6 @@ class BinanceExchange:
 
         # Local preparation happens before registration. After registration, a
         # failed reply or programming error can follow a successful write.
-        if not callable(getattr(self.client, method)):
-            raise TypeError("Protection submission SDK method is not callable")
         submission = None
 
         def register_if_eligible():
@@ -580,6 +587,8 @@ class BinanceExchange:
         try:
             data = self._call(method, mutation=True, protection_submission=True,
                               before_request=register_if_eligible, **args)
+        except MutationPrevented:
+            return None
         except OrderRejected as error:
             submission.state = ProtectionSubmissionState.REJECTED
             outcome = ProtectionPlacementOutcome.REJECTED

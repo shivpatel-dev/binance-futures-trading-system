@@ -6,7 +6,7 @@ import time
 from uuid import uuid4
 
 from .exchange import (
-    ExchangeError, OrderRejected, TERMINAL_ORDER_STATUSES, algo_trigger_evidence,
+    ExchangeError, MutationPrevented, OrderRejected, TERMINAL_ORDER_STATUSES, algo_trigger_evidence,
     protection_observation, remaining_quantity, stop_loss_covers, take_profit_covers,
 )
 from .models import (
@@ -44,6 +44,8 @@ class TradingService:
         self.stop = threading.Event()
         self.wait = wait or self.stop.wait
         self.wake = threading.Event()
+        self._mutation_boundary = threading.Lock()
+        self._shutdown_reconciled = False
         self._lock = threading.RLock()
         self._symbol_locks = {}
         # This service uses one exchange client bound to one account and environment.
@@ -64,6 +66,15 @@ class TradingService:
     def execute(self, signal):
         with self._symbol_lock(signal.symbol):
             return self._execute(signal)
+
+    def _authorize_mutation(self, record_intent=None):
+        # Called with the SDK request lock held. Never hold this lock across I/O.
+        with self._mutation_boundary:
+            if self.stop.is_set():
+                return False
+            if record_intent is not None:
+                record_intent()
+            return True
 
     def _execute(self, signal):
         if self.stop.is_set():
@@ -113,30 +124,34 @@ class TradingService:
         context = ActiveOrder(signal, None, intent=intent, entry_state=EntryState.RESERVED)
         with self._lock:
             self._active[signal.symbol] = context
+
+        def record_submission():
+            context.entry_state = EntryState.UNCERTAIN
+
         try:
-            self.exchange.leverage(signal.symbol, self.config.default_leverage)
+            self.exchange.leverage(signal.symbol, self.config.default_leverage, authorize=self._authorize_mutation)
             if self.stop.is_set():
                 return None
-            # From this point even an unexpected exception can follow an entry write.
-            context.entry_state = EntryState.UNCERTAIN
+            try:
+                result = self.exchange.entry(intent, authorize=lambda: self._authorize_mutation(record_submission))
+                self._confirm_entry(context, result)
+            except OrderRejected:
+                context.entry_state = EntryState.NO_FILL
+                self.alert(f"[{signal.symbol}] Entry {intent.client_order_id} rejected")
+                self._try_cleanup(signal.symbol)
+                return None
+            except ExchangeError:
+                if context.entry_state == EntryState.RESERVED:
+                    raise
+                return context
+        except MutationPrevented:
+            return None
         finally:
             if context.entry_state == EntryState.RESERVED:
                 with self._lock:
                     del self._active[signal.symbol]
-
-        try:
-            result = self.exchange.entry(intent)
-            self._confirm_entry(context, result)
-        except OrderRejected:
-            context.entry_state = EntryState.NO_FILL
-            self.alert(f"[{signal.symbol}] Entry {intent.client_order_id} rejected")
-            self._try_cleanup(signal.symbol)
-            return None
-        except ExchangeError:
-            return context
-        finally:
-            if context.entry_state == EntryState.UNCERTAIN:
-                self.alert(f"[{signal.symbol}] Entry {intent.client_order_id} submission uncertain; monitor will reconcile")
+            elif context.entry_state == EntryState.UNCERTAIN:
+                self.alert(f"[{signal.symbol}] Entry {intent.client_order_id} submission uncertain; reservation retained")
                 self.wake.set()
 
         deadline = self.clock() + self.config.order_lifetime_sec
@@ -150,7 +165,7 @@ class TradingService:
                 self.alert(f"[{signal.symbol}] Entry query unavailable; retaining order context")
             self.wait(1)
         # The runtime monitor retains unresolved orders rather than losing a late fill.
-        self.alert(f"[{signal.symbol}] Entry confirmation pending; monitor will reconcile")
+        self.alert(f"[{signal.symbol}] Entry confirmation pending; reservation retained")
         return context
 
     def _confirm_entry(self, context, order):
@@ -212,28 +227,41 @@ class TradingService:
 
     def _cancel_partial_entry(self, context):
         symbol = context.signal.symbol
-        context.cancel_attempts += 1
+        authorized = False
         query_error = None
+
+        def record_attempt():
+            nonlocal authorized
+            context.cancel_attempts += 1
+            authorized = True
+
         try:
-            order = self.exchange.cancel_order(symbol, context.order_id, intent=context.intent)
+            order = self.exchange.cancel_order(symbol, context.order_id, intent=context.intent,
+                                               authorize=lambda: self._authorize_mutation(record_attempt))
             self._observe_entry(context, order)
+        except MutationPrevented:
+            return context.observed_status
         except ExchangeError:
+            if not authorized:
+                raise
             self.alert(f"[{symbol}] Entry cancellation unconfirmed; querying the original order")
         finally:
             # Re-read even if the write raises. Preserve an unexpected write
             # exception if the follow-up read also fails with an exchange error.
-            try:
-                status = self._read_entry(context)
-            except ExchangeError as error:
-                query_error = error
-            finally:
-                context.next_cancel_at = self.clock() + _ENTRY_CANCEL_INTERVAL
+            if authorized:
+                try:
+                    status = self._read_entry(context)
+                except ExchangeError as error:
+                    query_error = error
+                finally:
+                    context.next_cancel_at = self.clock() + _ENTRY_CANCEL_INTERVAL
         if query_error is not None:
             raise query_error
         return status
 
     def _reconcile_queried_entry(self, context, status):
         if (status == "PARTIALLY_FILLED" and context.intent is not None and not self.config.dry_run
+                and not self.stop.is_set()
                 and context.cancel_attempts < _ENTRY_CANCEL_ATTEMPTS and self.clock() >= context.next_cancel_at):
             status = self._cancel_partial_entry(context)
         if status not in TERMINAL_ORDER_STATUSES:
@@ -320,10 +348,16 @@ class TradingService:
 
     def _cancel_protection(self, context, submission):
         identity = submission.observation.identity
-        cancellation = submission.cancellation = ProtectionCancellation(next_lookup_at=self.clock())
+        cancellation = ProtectionCancellation()
         snapshot = None
+
+        def record_attempt():
+            cancellation.next_lookup_at = self.clock()
+            submission.cancellation = cancellation
+
         try:
-            response = self.exchange.cancel_protection(submission.intent, identity)
+            response = self.exchange.cancel_protection(submission.intent, identity,
+                                                       authorize=lambda: self._authorize_mutation(record_attempt))
             submission.trigger_observed |= response.triggered
             observation = response.ordinary_observation
             if observation is not None:
@@ -332,19 +366,23 @@ class TradingService:
                 else:
                     self._observe_protection(context, submission, observation)
             cancellation.acknowledged = response.acknowledged
+        except MutationPrevented:
+            return None
         except ExchangeError:
-            pass
+            if submission.cancellation is not cancellation:
+                raise
         finally:
-            cancellation.state = ProtectionCancellationState.UNRESOLVED
-            if not cancellation.acknowledged:
-                self.alert(f"[{context.signal.symbol}] Protection {identity.family} {identity.client_id} "
-                           "cancellation unconfirmed; querying the original order")
-            # Even a programming error can follow a completed write. Query
-            # immediately, and let unexpected errors reach runtime reporting.
-            try:
-                snapshot = self._ownership_snapshot(context, reconcile=True, flat_only=True)
-            except ExchangeError:
-                self.alert(f"[{context.signal.symbol}] Cleanup deferred: exchange state unavailable")
+            if submission.cancellation is cancellation:
+                cancellation.state = ProtectionCancellationState.UNRESOLVED
+                if not cancellation.acknowledged:
+                    self.alert(f"[{context.signal.symbol}] Protection {identity.family} {identity.client_id} "
+                               "cancellation unconfirmed; querying the original order")
+                # Even a programming error can follow a completed write. Query
+                # immediately, and let unexpected errors reach runtime reporting.
+                try:
+                    snapshot = self._ownership_snapshot(context, reconcile=True, flat_only=True)
+                except ExchangeError:
+                    self.alert(f"[{context.signal.symbol}] Cleanup deferred: exchange state unavailable")
         return snapshot
 
     def _query_cancellation(self, context, submission):
@@ -657,6 +695,11 @@ class TradingService:
                    f"stop-loss={sl_state.value}; unresolved submissions={', '.join(unresolved) or 'none'}; "
                    "600-second automatic repair window ended, operator reconciliation required")
 
+    @staticmethod
+    def _protection_cancellation_pending(context):
+        return any(s.cancellation is not None and s.cancellation.state is not ProtectionCancellationState.RESOLVED
+                   for s in context.protection_submissions.values())
+
     def ensure_protection(self, context, *, reconcile=False):
         if self.config.dry_run:
             return False
@@ -668,10 +711,7 @@ class TradingService:
             if context.intent is None or not context.terminal_fill_ready:
                 return False
             self._expire_protection_monitoring(context)
-            if context.protection_expiry is not None or any(
-                s.cancellation is not None and s.cancellation.state is not ProtectionCancellationState.RESOLVED
-                for s in context.protection_submissions.values()
-            ):
+            if context.protection_expiry is not None or self._protection_cancellation_pending(context):
                 return False
             try:
                 return self._check_protection(context, reconcile=reconcile)
@@ -757,6 +797,8 @@ class TradingService:
                 return
             symbol = context.signal.symbol
             with self._symbol_lock(symbol):
+                if self.stop.is_set():
+                    return
                 with self._lock:
                     if self._active.get(symbol) is not context:
                         continue
@@ -784,5 +826,70 @@ class TradingService:
                 self.monitor_once()
 
     def shutdown(self):
-        self.stop.set()
+        with self._mutation_boundary:
+            first = not self.stop.is_set()
+            self.stop.set()
         self.wake.set()
+        return first
+
+    def reconcile_shutdown(self):
+        """Run one final pass after workers and the monitor have drained."""
+        with self._mutation_boundary:
+            if not self.stop.is_set():
+                raise RuntimeError("Shutdown reconciliation requires closed admission")
+            if self._shutdown_reconciled:
+                return
+            self._shutdown_reconciled = True
+        with self._lock:
+            contexts = list(self._active.values())
+        for context in contexts:
+            symbol = context.signal.symbol
+            with self._symbol_lock(symbol):
+                try:
+                    if context.entry_state is EntryState.UNCERTAIN:
+                        self._reconcile_uncertain_entry(context)
+                    elif context.entry_state is EntryState.CONFIRMED and not context.terminal_fill_ready:
+                        self._monitor_pending_entry(context)
+                    elif (context.terminal_fill_ready and self._protection_repair_open(context)
+                          and not self._protection_cancellation_pending(context)):
+                        self.ensure_protection(context, reconcile=True)
+                    else:
+                        self.cleanup_if_flat(symbol)
+                except ExchangeError as error:
+                    log.warning("[%s] Shutdown reconciliation deferred (%s)", symbol, type(error).__name__)
+                except Exception as error:
+                    # A programming failure must not hide other symbols' handoffs.
+                    log.error("[%s] Shutdown reconciliation failed (%s)", symbol, type(error).__name__)
+                finally:
+                    with self._lock:
+                        retained = self._active.get(symbol) is context
+                    if retained:
+                        self._report_shutdown_handoff(context)
+
+    def _report_shutdown_handoff(self, context):
+        tp, sl = context.latest_protection_coverage or _UNKNOWN_PROTECTION
+        protection = []
+        for submission in context.protection_submissions.values():
+            observation = submission.observation
+            cancellation = submission.cancellation
+            protection.append(
+                f"{submission.intent.family} client ID={submission.intent.client_id} "
+                f"exchange ID={observation.identity.order_id if observation else 'unknown'} "
+                f"state={submission.state.value} last status={observation.status if observation else 'unknown'} "
+                f"executed qty={submission.executed} trigger observed={submission.trigger_observed} "
+                f"cancellation={cancellation.state.value if cancellation else 'none'}"
+            )
+        log.critical(
+            "[%s] Shutdown operator handoff (testnet=%s). Entry client ID=%s orderId=%s position side=%s "
+            "state=%s last status=%s executed qty=%s observed average=%s confirmed qty=%s cancellation attempts=%s. "
+            "Last attributable exposure=%s last take-profit=%s last stop-loss=%s ownership conflict=%s. "
+            "protection orders=%s. Monitoring ended. Reconcile the entry, position and both order families "
+            "in the configured account and environment before resuming on this symbol.",
+            context.signal.symbol, self.config.binance_testnet, context.intent.client_order_id,
+            context.order_id or "unknown", context.intent.position_side, context.entry_state.value,
+            context.observed_status or "unknown",
+            context.observed_quantity, context.observed_average, context.filled, context.cancel_attempts,
+            context.remaining_exposure if context.remaining_exposure is not None else "unknown",
+            tp.value, sl.value, context.ownership_conflict is not None,
+            "; ".join(protection) or "none",
+        )

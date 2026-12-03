@@ -1,5 +1,5 @@
 from decimal import Decimal as D
-from binance_bot.exchange import ExchangeError, Filters, protection_observation
+from binance_bot.exchange import ExchangeError, Filters, MutationPrevented, protection_observation
 from binance_bot.models import (
     OrderIdentity, Position, ProtectionCancellationResponse, ProtectionIntent, ProtectionPlacementOutcome,
 )
@@ -51,10 +51,17 @@ class FakeExchange:
             raise self.orders_error
         return list(self.orders)
 
-    def leverage(self, symbol, leverage):
+    @staticmethod
+    def _authorize(authorize):
+        if authorize is not None and not authorize():
+            raise MutationPrevented("Synthetic mutation prevented")
+
+    def leverage(self, symbol, leverage, *, authorize=None):
+        self._authorize(authorize)
         self.created.append(("leverage", leverage))
 
-    def entry(self, intent):
+    def entry(self, intent, *, authorize=None):
+        self._authorize(authorize)
         self.created.append(("entry", intent.quantity))
         self.snapshot = Position(D(5), D(0)) if intent.side == "BUY" else Position(D(0), D(5))
         return dict(orderId=1, status="NEW", executedQty="0")
@@ -62,14 +69,16 @@ class FakeExchange:
     def order(self, symbol, order_id, *, intent=None):
         return self.fill.copy()
 
-    def cancel_order(self, symbol, order_id, *, intent=None):
+    def cancel_order(self, symbol, order_id, *, intent=None, authorize=None):
+        self._authorize(authorize)
         self.fill["status"] = "CANCELED"
         self.cancellations.append(order_id)
         quantity = D(self.fill["executedQty"])
         self.snapshot = Position(quantity, D(0)) if intent.side == "BUY" else Position(D(0), quantity)
         return self.fill.copy()
 
-    def cancel_protection(self, intent, identity):
+    def cancel_protection(self, intent, identity, *, authorize=None):
+        self._authorize(authorize)
         self.cancellations.append(identity)
         order = next(row for row in self.orders if row["identity"] == identity)
         self.retire_protection(order)

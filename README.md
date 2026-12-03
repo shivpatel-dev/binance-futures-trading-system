@@ -93,6 +93,14 @@ REST polling starts independently of the optional user-data websocket. Disabling
 
 Dry-run opens signal admission after exchange validation and configured probes for simulated execution. It skips the protection monitor and websocket, and exchange mutation guards stay in effect.
 
+## Shutdown and operator handoff
+
+Shutdown closes signal admission and revokes authorization for leverage changes, new entries, entry cancellations, and protection cleanup cancellations. The exchange adapter checks authorization after acquiring the synchronous SDK request lock, immediately before invoking the SDK. A request that obtained authorization before shutdown may finish. Its identity and any validated response or execution evidence stay with the reserved lifecycle. A denied request never reaches the SDK or counts as an ambiguous submission. Shutdown cancels queued trading work and wakes range and fill waits.
+
+The runtime drains active workers, the polling monitor, and message processing that may still use REST. It then makes one final reconciliation pass over retained symbols while the REST session is available. The pass uses only currently eligible operations under the existing attempt limits, cooldowns, and 600-second protection repair deadline. It uses the original order identity and existing transient read retries. It starts no new entry or cancellation, waits for no cooldown, and can still attach or verify protection for an attributable terminal fill under the normal ownership, coverage, and deadline checks. Shutdown leaves open positions and protection orders in place. The runtime waits for dependent work and websocket cleanup before closing REST.
+
+For each remaining reservation, the local log emits a `Shutdown operator handoff` record at critical level. Use the reported environment, symbol, position side, entry and protection identities, and last observed quantities and states to reconcile the configured account before resuming activity on that symbol. Monitor coverage ends even when the last observation verified both legs. A still-open or unresolved entry, including a partial fill without a confirmed terminal result, can require operator action. The pass is bounded by work and retry counts. Total exit time depends on active requests, SDK timeouts, and resource cleanup. Ownership, observations, and budgets are process-local and are lost on restart. [Issue #29](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/29)
+
 ## Signals and preserved behavior
 
 ```text
