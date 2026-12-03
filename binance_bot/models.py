@@ -114,6 +114,21 @@ class ProtectionPlacementOutcome(Enum):
     AMBIGUOUS = "ambiguous"
 
 
+class ProtectionState(Enum):
+    VERIFIED = "verified"
+    ABSENT = "absent"
+    INADEQUATE = "inadequate"
+    UNKNOWN = "unknown"
+
+
+class ProtectionMonitoringState(Enum):
+    NOT_YET_VERIFIED = "not yet verified"
+    VERIFIED = "verified"
+    UNRESOLVED = "unresolved"
+    EXPIRED_VERIFIED = "expired with last-known verified coverage"
+    OPERATOR_HANDOFF = "expired with unresolved coverage"
+
+
 @dataclass
 class ProtectionSubmission:
     intent: ProtectionIntent
@@ -141,7 +156,6 @@ class ActiveOrder:
     observed_quantity: Decimal = Decimal(0)
     observed_average: Decimal = Decimal(0)
     observed_status: str | None = None
-    terminal_fill_ready: bool = False
     cancel_attempts: int = 0
     next_cancel_at: float = 0
     reconcile_attempts: int = 0
@@ -149,6 +163,22 @@ class ActiveOrder:
     remaining_exposure: Decimal | None = None
     ownership_conflict: str | None = None
     protection_submissions: dict[str, ProtectionSubmission] = field(default_factory=dict)
+    latest_protection_coverage: tuple[ProtectionState, ProtectionState] | None = None
+    protection_expiry: ProtectionMonitoringState | None = None
+
+    @property
+    def terminal_fill_ready(self) -> bool:
+        return self.filled > 0
+
+    @property
+    def protection_monitoring(self) -> ProtectionMonitoringState:
+        if self.protection_expiry is not None:
+            return self.protection_expiry
+        if self.latest_protection_coverage is None:
+            return ProtectionMonitoringState.NOT_YET_VERIFIED
+        if self.latest_protection_coverage == (ProtectionState.VERIFIED, ProtectionState.VERIFIED):
+            return ProtectionMonitoringState.VERIFIED
+        return ProtectionMonitoringState.UNRESOLVED
 
     @property
     def protection_identities(self) -> dict[tuple[str, int], OrderIdentity]:

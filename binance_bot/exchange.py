@@ -283,7 +283,8 @@ class BinanceExchange:
         self._request_lock = threading.Lock()
         self._websocket = None
 
-    def _call(self, method, *, mutation=False, entry_submission=False, protection_submission=False, **kwargs):
+    def _call(self, method, *, mutation=False, entry_submission=False, protection_submission=False,
+              before_request=None, **kwargs):
         from binance.exceptions import BinanceAPIException, BinanceOrderException, BinanceRequestException
         from requests.exceptions import ConnectionError, Timeout
 
@@ -298,6 +299,8 @@ class BinanceExchange:
         def request():
             # The synchronous SDK stores and reads its response on the shared client.
             with self._request_lock:
+                if before_request is not None and not before_request():
+                    return None
                 return getattr(self.client, method)(**kwargs)
 
         try:
@@ -478,7 +481,7 @@ class BinanceExchange:
             if not isinstance(data, dict) or type(data.get("code")) is not int or data["code"] != 200:
                 raise ExchangeError(f"{method}: invalid cancellation acknowledgement")
 
-    def _submit_protection(self, intent, register, acknowledge, record_outcome):
+    def _submit_protection(self, intent, register, acknowledge, record_outcome, can_submit):
         method = "futures_create_order"
         args = dict(symbol=intent.entry.signal.symbol, side=intent.side, type=intent.order_type)
         if intent.entry.position_side != "BOTH":
@@ -498,19 +501,32 @@ class BinanceExchange:
         # failed reply or programming error can follow a successful write.
         if not callable(getattr(self.client, method)):
             raise TypeError("Protection submission SDK method is not callable")
-        submission = register(intent)
+        submission = None
+
+        def register_if_eligible():
+            # A write can wait behind another symbol's SDK request. Check
+            # eligibility after that wait, immediately before registering it.
+            nonlocal submission
+            if not can_submit():
+                return False
+            submission = register(intent)
+            return True
+
         outcome = ProtectionPlacementOutcome.AMBIGUOUS
         try:
-            data = self._call(method, mutation=True, protection_submission=True, **args)
+            data = self._call(method, mutation=True, protection_submission=True,
+                              before_request=register_if_eligible, **args)
         except OrderRejected as error:
             submission.state = ProtectionSubmissionState.REJECTED
             outcome = ProtectionPlacementOutcome.REJECTED
             return error.code
         else:
-            acknowledge(submission, protection_observation(data, intent, method))
-            outcome = ProtectionPlacementOutcome.ACKNOWLEDGED
+            if submission is not None:
+                acknowledge(submission, protection_observation(data, intent, method))
+                outcome = ProtectionPlacementOutcome.ACKNOWLEDGED
         finally:
-            record_outcome(intent.family, outcome)
+            if submission is not None:
+                record_outcome(intent.family, outcome)
 
     def protection_order(self, intent):
         if intent.family == "ordinary":
@@ -521,7 +537,7 @@ class BinanceExchange:
             data = self._call(method, clientAlgoId=intent.client_id)
         return protection_observation(data, intent, method)
 
-    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, record_outcome, recheck_stop,
+    def protect(self, intent, quantity, tp, sl, *, register, acknowledge, record_outcome, recheck_stop, can_submit,
                 place_tp=True, place_sl=True):
         if self.config.dry_run:
             raise ExchangeError("Exchange mutation blocked by DRY_RUN")
@@ -536,7 +552,7 @@ class BinanceExchange:
                 return None
             protection = ProtectionIntent(intent, family, f"bfts{uuid4().hex}", price,
                                           submitted_quantity, working_type)
-            return self._submit_protection(protection, register, acknowledge, record_outcome)
+            return self._submit_protection(protection, register, acknowledge, record_outcome, can_submit)
 
         if place_tp:
             submit("ordinary", filters.price(tp), filters.quantity(quantity))

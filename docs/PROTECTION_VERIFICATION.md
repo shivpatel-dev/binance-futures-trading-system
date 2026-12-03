@@ -27,6 +27,19 @@ Stop-loss uses a conditional algo `STOP_MARKET` with `algoStatus: NEW`. Its `tri
 | Inadequate | The owned order is visible but has incompatible coverage or settings. The service reports the leg and leaves that order in place. |
 | Unknown | Evidence is unavailable, invalid, contradictory, transitional, or unresolved. The service defers protection writes and retains the symbol reservation when reconciliation remains unresolved. |
 
+## Monitoring expiry and operator handoff
+
+The service records the confirmed terminal entry quantity and usable average price before attempting protection. At that point it starts one 600-second monotonic repair window for the lifecycle. Failed or successful placement, subsequent monitor passes, targeted lookups, and websocket wakeups use the original deadline. The monitor keeps its five-second cadence and can also wake on websocket events. Each take-profit, stop-loss, and quantity fallback write checks the deadline at the SDK request boundary. A request already started may finish and contribute evidence.
+
+Protection starts unverified. During the window, both legs must verify against positive attributable exposure in the same check for overall coverage to be verified. An inadequate leg, an unavailable or contradictory snapshot, or a position change that invalidates the earlier check leaves coverage unresolved. Flatness is evaluated for cleanup separately from protection coverage.
+
+- **Normal expiry** applies when the latest available coverage observation verified both legs. Automatic repair and regular coverage checks end. The retained verification describes the last observation. Continuing protection and position closure require fresh evidence.
+- **Operator handoff** applies when coverage is unverified, inadequate, partially verified, or unknown at expiry. The service alerts once with the symbol, entry client and exchange IDs, confirmed quantity, last-known attributable exposure and leg outcomes, and unresolved submission identities when available. These are retained observations. The operator must reconcile the entry, the applicable position legs, and the ordinary and algo orders in the intended account and environment before resuming activity on the unresolved symbol.
+
+Both expiry states retain the reservation and entry and submission evidence. Existing bounded read-only reconciliation may still resolve protection identities and improve retained observations. Its three-cycle budget and five-second cooldown continue across expiry. Late recovery leaves the repair window closed and any established operator handoff in effect. The runtime leaves orders and exposure in place. Cleanup still requires resolved entry ownership, trustworthy flatness, and clear ordinary and algo order snapshots with no unresolved submissions or ownership conflict. See [Entry admission and position ownership](ENTRY_OWNERSHIP.md).
+
+Monitoring state, reservations, observations, and retry budgets are process-local. Restart discards them. Reconcile unresolved symbols before resuming signal processing after a restart. [Issue #23](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/23)
+
 ## Placement outcomes
 
 The placement log records independent outcomes for take-profit and stop-loss on each pass. A leg can be unattempted, fail a local check before submission, receive a definitive rejection or a validated acknowledgement, or have an ambiguous submission. Each submitted order retains its intent and any validated acknowledgement within the entry lifecycle, including when the other leg fails. A quantity fallback has its own submission record. Coverage still requires a fresh position and open-order observation after handled placement outcomes. For example, a rejected take-profit can be absent while a stop verifies, leaving overall protection unconfirmed.
