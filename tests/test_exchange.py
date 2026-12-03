@@ -24,8 +24,6 @@ def adapter(dry_run=False, dual=False):
     client.futures_position_information.return_value = [dict(symbol="BTCUSDT", positionSide="BOTH", positionAmt="0")]
     client.futures_get_open_orders.return_value = []
     client.futures_get_open_algo_orders.return_value = []
-    client.futures_cancel_all_open_orders.return_value = {"code": 200, "msg": "Canceled"}
-    client.futures_cancel_all_algo_open_orders.return_value = {"code": 200, "msg": "Canceled"}
     client.futures_exchange_info.return_value = {"symbols": [{"symbol": "BTCUSDT", "filters": [
         {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
         {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
@@ -339,16 +337,13 @@ def test_order_query_failure_cannot_be_empty(monkeypatch):
     assert client.futures_get_open_algo_orders.call_count == 1
 
 
-def test_algo_order_normalization_and_cleanup():
+def test_algo_order_normalization():
     exchange, client = adapter()
     client.futures_get_open_algo_orders.return_value = [
         dict(symbol="BTCUSDT", algoId=2, clientAlgoId="sl", orderType="STOP_MARKET", triggerPrice="99",
              side="SELL", positionSide="BOTH")
     ]
     assert exchange.open_orders("BTCUSDT")[0]["type"] == "STOP_MARKET"
-    exchange.cancel_all("BTCUSDT")
-    client.futures_cancel_all_open_orders.assert_called_once()
-    client.futures_cancel_all_algo_open_orders.assert_called_once()
 
 
 def test_dry_run_adapter_blocks_all_writes():
@@ -356,7 +351,7 @@ def test_dry_run_adapter_blocks_all_writes():
     signal = parse_signal("long BTCUSDT entry CMP")
     intent = EntryIntent(signal, "test-entry", "1.000", "BOTH")
     for operation in (lambda: exchange.entry(intent), lambda: exchange.leverage("BTCUSDT", 5),
-                      lambda: exchange.cancel_all("BTCUSDT"), lambda: exchange.cancel_order("BTCUSDT", 1),
+                      lambda: exchange.cancel_order("BTCUSDT", 1),
                       lambda: submit_protection(exchange)):
         with pytest.raises(ExchangeError):
             operation()
@@ -515,19 +510,6 @@ def test_invalid_leverage_acknowledgement_is_ambiguous_and_never_replayed(respon
         exchange.leverage("BTCUSDT", 5)
     assert type(caught.value) is ExchangeError
     client.futures_change_leverage.assert_called_once_with(symbol="BTCUSDT", leverage=5)
-
-
-@pytest.mark.parametrize("method", ["futures_cancel_all_open_orders", "futures_cancel_all_algo_open_orders"])
-def test_invalid_bulk_cancel_acknowledgement_is_ambiguous_and_never_replayed(method):
-    exchange, client = adapter()
-    endpoint = getattr(client, method)
-    endpoint.return_value = {"code": -4136, "msg": "untrusted"}
-    with pytest.raises(ExchangeError) as caught:
-        exchange.cancel_all("BTCUSDT")
-    assert type(caught.value) is ExchangeError
-    endpoint.assert_called_once_with(symbol="BTCUSDT")
-    client.futures_cancel_all_open_orders.assert_called_once_with(symbol="BTCUSDT")
-    assert client.futures_cancel_all_algo_open_orders.call_count == int(method == "futures_cancel_all_algo_open_orders")
 
 
 @pytest.mark.parametrize("through_adapter", [False, True], ids=["raw-sdk-race", "adapter-isolation"])

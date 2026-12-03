@@ -470,12 +470,15 @@ def test_confirmed_take_profit_fill_requires_flatness_and_resolved_stop_before_r
     context = scenario.service.execute(signal())
     old_tp = scenario.retire("ordinary", status="FILLED", executedQty="5")
     scenario.expose()
+    scenario.client.futures_cancel_algo_order.side_effect = Timeout()
     assert not scenario.service.cleanup_if_flat("BTCUSDT")
     assert not scenario.service.cleanup_if_flat("BTCUSDT")
     tp = context.protection_submissions[old_tp["clientOrderId"]]
     assert tp.state is ProtectionSubmissionState.TERMINAL
     scenario.retire("algo")
     assert not scenario.service.cleanup_if_flat("BTCUSDT")
+    scenario.now[0] = 5
     assert scenario.service.cleanup_if_flat("BTCUSDT")
     assert len(scenario.writes) == 2
-    assert_no_cleanup(scenario.client)
+    scenario.client.futures_cancel_order.assert_not_called()
+    scenario.client.futures_cancel_algo_order.assert_called_once()

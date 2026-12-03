@@ -36,15 +36,11 @@ def test_uses_actual_average_and_no_duplicate_ws_protection(side, tp, sl):
 
 def test_confirmed_flat_cleanup():
     service, exchange, signal = setup()
-    service.execute(signal)
+    context = service.execute(signal)
     exchange.snapshot = Position(D(0), D(0))
-    assert not service.cleanup_if_flat(signal.symbol)
-    assert signal.symbol in service._active
-    for order in list(exchange.orders):
-        exchange.retire_protection(order)
-    assert not service.cleanup_if_flat(signal.symbol)
     assert service.cleanup_if_flat(signal.symbol)
-    assert not service._active and not exchange.cancellations
+    assert not service._active
+    assert exchange.cancellations == list(context.protection_identities.values())
 
 
 def test_position_failure_never_cleans():

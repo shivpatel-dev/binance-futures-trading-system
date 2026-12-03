@@ -7,8 +7,8 @@ import time
 from uuid import uuid4
 
 from .models import (
-    OrderIdentity, Position, ProtectionIntent, ProtectionObservation, ProtectionPlacementOutcome,
-    ProtectionSubmissionState,
+    OrderIdentity, Position, ProtectionCancellationResponse, ProtectionIntent, ProtectionObservation,
+    ProtectionPlacementOutcome, ProtectionSubmissionState,
 )
 
 
@@ -198,6 +198,52 @@ def algo_trigger_evidence(data):
             or bool(data.get("actualType"))
             or _remote_decimal(data, "actualQty", "Stop trigger history", default="0") != 0
             or _remote_decimal(data, "actualPrice", "Stop trigger history", default="0") != 0)
+
+
+def _algo_cancellation_response(data, intent, identity, operation):
+    # The documented reply contains the two IDs and success metadata. Check
+    # any original-order fields supplied with a trigger observation as well.
+    expected = {
+        "symbol": intent.entry.signal.symbol, "algoType": "CONDITIONAL", "orderType": intent.order_type,
+        "type": intent.order_type, "side": intent.side, "positionSide": intent.entry.position_side,
+        "workingType": intent.working_type,
+    }
+    if (not isinstance(data, dict) or _order_identity(data, "algo", operation) != identity
+            or any(field in data for field in ("orderId", "clientOrderId", "status"))
+            or any(data.get(field, value) != value for field, value in expected.items())):
+        raise ExchangeError(f"{operation}: response does not match original stop identity or intent")
+    for field, value in (("closePosition", intent.close_position), ("reduceOnly", intent.reduce_only),
+                         ("priceProtect", intent.price_protect)):
+        if field in data and _response_bool(data, field, operation) != value:
+            raise ExchangeError(f"{operation}: response does not match original stop intent")
+    for field, value in (("triggerPrice", intent.price), ("quantity", intent.quantity or "0")):
+        if field in data and _remote_decimal(data, field, operation) != Decimal(value):
+            raise ExchangeError(f"{operation}: response does not match original stop intent")
+
+    # Malformed acknowledgement metadata or a different trigger field cannot
+    # erase a well-formed trigger indication for the verified algo identity.
+    status = data.get("algoStatus", "CANCELED")
+    actual_order = data.get("actualOrderId", "")
+    actual_type = data.get("actualType", "")
+    trigger_time = data.get("triggerTime", 0)
+    order_valid = isinstance(actual_order, str) and (actual_order == "" or bool(re.fullmatch(r"[1-9][0-9]*", actual_order)))
+    type_valid = isinstance(actual_type, str) and (actual_type == "" or bool(actual_type.strip()))
+    time_valid = type(trigger_time) is int and trigger_time >= 0
+    history_valid = order_valid and type_valid and time_valid
+    triggered = (status in _ALGO_TRIGGER_STATUSES
+                 or (order_valid and actual_order != "") or (type_valid and actual_type != "")
+                 or (time_valid and trigger_time > 0))
+    for field in ("actualQty", "actualPrice"):
+        try:
+            amount = _remote_decimal(data, field, operation, default="0")
+        except ExchangeError:
+            history_valid = False
+        else:
+            history_valid &= amount >= 0
+            triggered |= amount > 0
+    acknowledged = (data.get("code") == "200" and data.get("msg") == "success"
+                    and status == "CANCELED" and history_valid and not triggered)
+    return ProtectionCancellationResponse(acknowledged, triggered=triggered)
 
 
 def protection_observation(data, intent, operation):
@@ -474,12 +520,27 @@ class BinanceExchange:
             _validate_entry_snapshot(data, intent, method)
         return data
 
-    def cancel_all(self, symbol):
-        for method in ("futures_cancel_all_open_orders", "futures_cancel_all_algo_open_orders"):
-            data = self._call(method, mutation=True, symbol=symbol)
-            # The successful bulk-cancel response contains a code but no symbol or order ID.
-            if not isinstance(data, dict) or type(data.get("code")) is not int or data["code"] != 200:
+    def cancel_protection(self, intent, identity) -> ProtectionCancellationResponse:
+        """Cancel an owned order and classify acknowledgement and evidence independently."""
+        if (identity.family != intent.family or identity.client_id != intent.client_id
+                or type(identity.order_id) is not int or identity.order_id <= 0):
+            raise ValueError("Cancellation identity does not match protection intent")
+        symbol = intent.entry.signal.symbol
+        if intent.family == "ordinary":
+            method = "futures_cancel_order"
+            data = self._call(method, mutation=True, symbol=symbol, orderId=identity.order_id)
+            observation = protection_observation(data, intent, method)
+            if (observation.identity != identity
+                    or data.get("origClientOrderId", identity.client_id) != identity.client_id
+                    or ("cumQty" in data and _remote_decimal(data, "cumQty", method) != observation.executed)):
                 raise ExchangeError(f"{method}: invalid cancellation acknowledgement")
+            return ProtectionCancellationResponse(observation.status == "CANCELED", ordinary_observation=observation)
+
+        method = "futures_cancel_algo_order"
+        # The documented algo cancel has no symbol parameter. Its numeric ID
+        # is scoped to a symbol, so send the original application client ID.
+        data = self._call(method, mutation=True, clientAlgoId=identity.client_id)
+        return _algo_cancellation_response(data, intent, identity, method)
 
     def _submit_protection(self, intent, register, acknowledge, record_outcome, can_submit):
         method = "futures_create_order"
