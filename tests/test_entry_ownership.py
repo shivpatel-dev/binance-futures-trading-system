@@ -59,6 +59,7 @@ def snapshot(args, *, status="NEW"):
 
 def assert_no_cleanup(client):
     client.futures_cancel_order.assert_not_called()
+    client.futures_cancel_algo_order.assert_not_called()
     client.futures_cancel_all_open_orders.assert_not_called()
     client.futures_cancel_all_algo_open_orders.assert_not_called()
 

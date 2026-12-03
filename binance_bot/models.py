@@ -106,6 +106,28 @@ class ProtectionSubmissionState(Enum):
     TERMINAL = "terminal"
 
 
+class ProtectionCancellationState(Enum):
+    ATTEMPTED = "attempted"
+    UNRESOLVED = "unresolved"
+    RESOLVED = "resolved"
+    OPERATOR_REQUIRED = "operator reconciliation required"
+
+
+@dataclass(frozen=True)
+class ProtectionCancellationResponse:
+    acknowledged: bool
+    ordinary_observation: ProtectionObservation | None = None
+    triggered: bool = False
+
+
+@dataclass
+class ProtectionCancellation:
+    state: ProtectionCancellationState = ProtectionCancellationState.ATTEMPTED
+    acknowledged: bool = False
+    lookup_attempts: int = 0
+    next_lookup_at: float = 0
+
+
 class ProtectionPlacementOutcome(Enum):
     NOT_ATTEMPTED = "not attempted"
     PRE_SUBMISSION_FAILURE = "pre-submission failure"
@@ -139,6 +161,7 @@ class ProtectionSubmission:
     needs_query: bool = False
     attempts: int = 0
     next_attempt_at: float = 0
+    cancellation: ProtectionCancellation | None = None
 
 
 @dataclass
@@ -152,7 +175,6 @@ class ActiveOrder:
     entry_state: EntryState = EntryState.CONFIRMED
     lookup_attempts: int = 0
     next_lookup_at: float = 0
-    cleanup_alerted: bool = False
     observed_quantity: Decimal = Decimal(0)
     observed_average: Decimal = Decimal(0)
     observed_status: str | None = None

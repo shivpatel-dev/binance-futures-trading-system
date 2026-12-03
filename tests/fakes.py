@@ -1,6 +1,8 @@
 from decimal import Decimal as D
 from binance_bot.exchange import ExchangeError, Filters, protection_observation
-from binance_bot.models import OrderIdentity, Position, ProtectionIntent, ProtectionPlacementOutcome
+from binance_bot.models import (
+    OrderIdentity, Position, ProtectionCancellationResponse, ProtectionIntent, ProtectionPlacementOutcome,
+)
 
 
 def protection_response(args, order_id, client_id=None):
@@ -67,8 +69,12 @@ class FakeExchange:
         self.snapshot = Position(quantity, D(0)) if intent.side == "BUY" else Position(D(0), quantity)
         return self.fill.copy()
 
-    def cancel_all(self, symbol):
-        self.cancellations.append(symbol)
+    def cancel_protection(self, intent, identity):
+        self.cancellations.append(identity)
+        order = next(row for row in self.orders if row["identity"] == identity)
+        self.retire_protection(order)
+        observation = self.protection_order(intent) if identity.family == "ordinary" else None
+        return ProtectionCancellationResponse(True, ordinary_observation=observation)
 
     def retire_protection(self, order):
         identity = order["identity"]

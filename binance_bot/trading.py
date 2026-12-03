@@ -10,8 +10,9 @@ from .exchange import (
     protection_observation, remaining_quantity, stop_loss_covers, take_profit_covers,
 )
 from .models import (
-    ActiveOrder, EntryIntent, EntryMode, EntryState, ProtectionMonitoringState, ProtectionPlacementOutcome,
-    ProtectionState, ProtectionSubmission, ProtectionSubmissionState, Side,
+    ActiveOrder, EntryIntent, EntryMode, EntryState, ProtectionCancellation, ProtectionCancellationState,
+    ProtectionMonitoringState, ProtectionPlacementOutcome, ProtectionState, ProtectionSubmission,
+    ProtectionSubmissionState, Side,
 )
 
 log = logging.getLogger(__name__)
@@ -23,6 +24,8 @@ _ENTRY_CANCEL_ATTEMPTS = 2
 _ENTRY_CANCEL_INTERVAL = 5
 _PROTECTION_LOOKUP_ATTEMPTS = 3
 _PROTECTION_LOOKUP_INTERVAL = 5
+_PROTECTION_CANCEL_LOOKUPS = 3
+_PROTECTION_CANCEL_INTERVAL = 5
 _PROTECTION_REPAIR_SECONDS = 600
 _UNKNOWN_PROTECTION = (ProtectionState.UNKNOWN, ProtectionState.UNKNOWN)
 
@@ -276,26 +279,93 @@ class TradingService:
                 context = self._active.get(symbol)
             if context is None or context.intent is None:
                 return False
-            if context.entry_state != EntryState.NO_FILL and not context.terminal_fill_ready:
+            if (context.entry_state is not EntryState.NO_FILL
+                    and not (context.entry_state is EntryState.CONFIRMED and context.terminal_fill_ready)):
                 return False
             self._expire_protection_monitoring(context)
             try:
                 snapshot = self._ownership_snapshot(context, reconcile=True, flat_only=True)
+                while snapshot is not None and snapshot[0] == 0:
+                    _, orders, states = snapshot
+                    if ProtectionState.UNKNOWN in states:
+                        return False
+                    if not orders:
+                        with self._lock:
+                            del self._active[symbol]
+                        return True
+                    target = self._cleanup_target(context, orders)
+                    if target is None or self.stop.is_set():
+                        return False
+                    snapshot = self._cancel_protection(context, target)
+                return False
             finally:
                 self._expire_protection_monitoring(context)
-            if snapshot is None or snapshot[0] > 0:
-                return False
-            _, orders, states = snapshot
-            if ProtectionState.UNKNOWN in states:
-                return False
-            if orders:
-                if not context.cleanup_alerted:
-                    self.alert(f"[{symbol}] Flat with outstanding orders; ownership retained for operator review")
-                    context.cleanup_alerted = True
-                return False
-            with self._lock:
-                del self._active[symbol]
-            return True
+
+    def _cleanup_target(self, context, orders):
+        # A coverage check can accept an inadequate order as owned. A
+        # cancellation requires every outstanding row to match its intent.
+        for row in orders:
+            identity = row["identity"]
+            submission = context.protection_submissions[identity.client_id]
+            try:
+                visible = protection_observation(row, submission.intent, "Cleanup open order")
+            except ExchangeError:
+                self._record_ownership_conflict(context,
+                                                f"{identity.family} order {identity.order_id} contradicts protection intent")
+                return None
+            if (submission.cancellation is not None or visible.identity != submission.observation.identity
+                    or visible.status not in ("NEW", "PARTIALLY_FILLED") or visible.triggered):
+                return None
+        return context.protection_submissions[orders[0]["identity"].client_id]
+
+    def _cancel_protection(self, context, submission):
+        identity = submission.observation.identity
+        cancellation = submission.cancellation = ProtectionCancellation(next_lookup_at=self.clock())
+        snapshot = None
+        try:
+            response = self.exchange.cancel_protection(submission.intent, identity)
+            submission.trigger_observed |= response.triggered
+            observation = response.ordinary_observation
+            if observation is not None:
+                if response.acknowledged:
+                    self._retain_protection_execution(submission, observation.executed)
+                else:
+                    self._observe_protection(context, submission, observation)
+            cancellation.acknowledged = response.acknowledged
+        except ExchangeError:
+            pass
+        finally:
+            cancellation.state = ProtectionCancellationState.UNRESOLVED
+            if not cancellation.acknowledged:
+                self.alert(f"[{context.signal.symbol}] Protection {identity.family} {identity.client_id} "
+                           "cancellation unconfirmed; querying the original order")
+            # Even a programming error can follow a completed write. Query
+            # immediately, and let unexpected errors reach runtime reporting.
+            try:
+                snapshot = self._ownership_snapshot(context, reconcile=True, flat_only=True)
+            except ExchangeError:
+                self.alert(f"[{context.signal.symbol}] Cleanup deferred: exchange state unavailable")
+        return snapshot
+
+    def _query_cancellation(self, context, submission):
+        observation = self.exchange.protection_order(submission.intent)
+        self._observe_protection(context, submission, observation)
+        cancellation = submission.cancellation
+        if (cancellation.acknowledged and submission.intent.family == "ordinary"
+                and observation.terminal and observation.status != "CANCELED"):
+            raise ExchangeError("Terminal order status contradicts ordinary cancellation acknowledgement")
+
+    def _finish_cancellation_cycle(self, context, submission):
+        cancellation = submission.cancellation
+        if cancellation.state is ProtectionCancellationState.RESOLVED:
+            return
+        cancellation.next_lookup_at = self.clock() + _PROTECTION_CANCEL_INTERVAL
+        if cancellation.lookup_attempts == _PROTECTION_CANCEL_LOOKUPS:
+            cancellation.state = ProtectionCancellationState.OPERATOR_REQUIRED
+            identity = submission.observation.identity
+            self.alert(f"[{context.signal.symbol}] Protection {identity.family} {identity.client_id} "
+                       f"exchange ID={identity.order_id} cancellation unresolved; "
+                       "automatic cancellation reconciliation exhausted, operator reconciliation required")
 
     def _try_cleanup(self, symbol):
         try:
@@ -332,7 +402,7 @@ class TradingService:
         context.remaining_exposure = quantity
         return quantity
 
-    def _owned_open_orders(self, context):
+    def _owned_open_orders(self, context, *, cleanup=False):
         orders = self.exchange.open_orders(context.signal.symbol)
         close_side = "SELL" if context.intent.side == "BUY" else "BUY"
         for order in orders:
@@ -343,6 +413,10 @@ class TradingService:
                 self._record_ownership_conflict(context, f"unattributed {identity.family} order {identity.order_id}")
                 return None
             if submission.observation is None or submission.observation.identity != identity:
+                if cleanup and submission.observation is not None:
+                    self._record_ownership_conflict(context,
+                                                    f"contradictory {identity.family} order identity {identity.order_id}")
+                    return None
                 # A matching pending client ID needs a targeted query before
                 # this row can be attributed or used as protection evidence.
                 submission.state = ProtectionSubmissionState.UNRESOLVED
@@ -391,11 +465,25 @@ class TradingService:
     def _ownership_snapshot(self, context, *, reconcile=False, flat_only=False):
         attempted = []
         queried = set()
+        cancellation_cycles = []
+        cancellation_queried = set()
         prior_quantity = context.remaining_exposure
         coverage = _UNKNOWN_PROTECTION
         try:
             if reconcile:
                 for submission in context.protection_submissions.values():
+                    cancellation = submission.cancellation
+                    if cancellation is not None:
+                        if (flat_only and cancellation.state is ProtectionCancellationState.UNRESOLVED
+                                and self.clock() >= cancellation.next_lookup_at):
+                            cancellation.lookup_attempts += 1
+                            cancellation_cycles.append(submission)
+                            try:
+                                self._query_cancellation(context, submission)
+                            except ExchangeError:
+                                continue
+                            cancellation_queried.add(submission.intent.client_id)
+                        continue
                     if (submission.state is not ProtectionSubmissionState.UNRESOLVED
                             or submission.attempts >= _PROTECTION_LOOKUP_ATTEMPTS
                             or self.clock() < submission.next_attempt_at):
@@ -412,22 +500,22 @@ class TradingService:
             quantity = self._attributable_quantity(context)
             if quantity is None:
                 return None
-            if flat_only and quantity > 0 and not attempted:
+            if flat_only and quantity > 0 and not attempted and not cancellation_cycles:
                 # Cleanup only read the position. An unchanged quantity does
                 # not supply a new coverage observation.
                 if quantity == prior_quantity:
                     coverage = context.latest_protection_coverage
                 return None
             try:
-                orders = self._owned_open_orders(context)
+                orders = self._owned_open_orders(context, cleanup=flat_only and quantity == 0)
             except ExchangeError:
                 for submission in context.protection_submissions.values():
-                    if submission.state is ProtectionSubmissionState.PRESENT:
+                    if submission.state is ProtectionSubmissionState.PRESENT and submission.cancellation is None:
                         submission.state = ProtectionSubmissionState.UNRESOLVED
                         submission.needs_query = True
                 raise
             if orders is not None:
-                states = self._protection_coverage(context, quantity, orders, queried)
+                states = self._protection_coverage(context, quantity, orders, queried, cancellation_queried)
                 tp_state, sl_state = states
                 coverage = states if quantity > 0 else (
                     ProtectionState.UNKNOWN if tp_state is ProtectionState.VERIFIED else tp_state,
@@ -437,6 +525,8 @@ class TradingService:
         finally:
             if context.terminal_fill_ready:
                 context.latest_protection_coverage = coverage
+            for submission in cancellation_cycles:
+                self._finish_cancellation_cycle(context, submission)
             for submission in attempted:
                 if submission.state is not ProtectionSubmissionState.UNRESOLVED:
                     continue
@@ -487,7 +577,7 @@ class TradingService:
         submission.next_attempt_at = 0
         return ProtectionState.VERIFIED if covers else ProtectionState.INADEQUATE
 
-    def _protection_coverage(self, context, quantity, orders, queried):
+    def _protection_coverage(self, context, quantity, orders, queried, cancellation_queried):
         by_client = {order["identity"].client_id: order for order in orders}
         states = {"ordinary": ProtectionState.ABSENT, "algo": ProtectionState.ABSENT}
         for client_id, submission in context.protection_submissions.items():
@@ -496,6 +586,27 @@ class TradingService:
             intent = submission.intent
             order = by_client.get(client_id)
             observation = submission.observation
+            cancellation = submission.cancellation
+            if cancellation is not None:
+                if order is not None:
+                    # An outstanding row contradicts terminal resolution. It
+                    # can still carry execution or trigger evidence. Its
+                    # presence cannot reset either reconciliation budget.
+                    try:
+                        if intent.family == "algo":
+                            submission.trigger_observed |= algo_trigger_evidence(order)
+                        visible = protection_observation(order, intent, "Cleanup open order")
+                        if visible.identity == observation.identity:
+                            self._retain_protection_execution(submission, visible.executed)
+                    except ExchangeError:
+                        pass
+                elif (client_id in cancellation_queried and observation.terminal and not submission.trigger_observed
+                      and quantity == 0):
+                    cancellation.state = ProtectionCancellationState.RESOLVED
+                    submission.state = ProtectionSubmissionState.TERMINAL
+                    continue
+                states[intent.family] = ProtectionState.UNKNOWN
+                continue
             if (submission.attempts == _PROTECTION_LOOKUP_ATTEMPTS and client_id not in queried):
                 state = ProtectionState.UNKNOWN
             elif order is not None:
@@ -557,7 +668,10 @@ class TradingService:
             if context.intent is None or not context.terminal_fill_ready:
                 return False
             self._expire_protection_monitoring(context)
-            if context.protection_expiry is not None:
+            if context.protection_expiry is not None or any(
+                s.cancellation is not None and s.cancellation.state is not ProtectionCancellationState.RESOLVED
+                for s in context.protection_submissions.values()
+            ):
                 return False
             try:
                 return self._check_protection(context, reconcile=reconcile)

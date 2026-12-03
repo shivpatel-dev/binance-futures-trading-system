@@ -131,7 +131,8 @@ def test_new_observation_invalidates_previously_verified_coverage(observation):
         expected = (Coverage.UNKNOWN, Coverage.UNKNOWN)
     elif observation == "flat":
         scenario.expose()
-        expected = (Coverage.INADEQUATE, Coverage.UNKNOWN)
+        scenario.client.futures_cancel_order.side_effect = api_error(-2011)
+        expected = (Coverage.UNKNOWN, Coverage.UNKNOWN)
     else:
         scenario.expose(long="6")
         expected = (Coverage.UNKNOWN, Coverage.UNKNOWN)
