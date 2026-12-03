@@ -1,6 +1,8 @@
 """Binance transport and exchange precision. No clients are created on import."""
+import asyncio
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP, localcontext
+import logging
 import re
 import threading
 import time
@@ -11,6 +13,7 @@ from .models import (
     ProtectionPlacementOutcome, ProtectionSubmissionState,
 )
 
+log = logging.getLogger(__name__)
 
 TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
 _ORDER_STATUSES = TERMINAL_ORDER_STATUSES | {"NEW", "PARTIALLY_FILLED"}
@@ -23,6 +26,7 @@ _STOP_FALLBACK_CODES = {-1106, -4136}
 _PROTECTION_REJECTION_CODES = _STOP_FALLBACK_CODES | {-1102, -1121, -2019, -2021, -2022}
 _ALGO_TRIGGER_STATUSES = ("TRIGGERING", "TRIGGERED", "FINISHED", "REJECTED")
 _ALGO_TERMINAL_STATUSES = ("CANCELED", "EXPIRED")
+_STREAM_CLOSE_TIMEOUT = 15
 
 
 class ExchangeError(RuntimeError):
@@ -327,7 +331,6 @@ class BinanceExchange:
         self._dual = None
         self._cache_lock = threading.RLock()
         self._request_lock = threading.Lock()
-        self._websocket = None
 
     def _call(self, method, *, mutation=False, entry_submission=False, protection_submission=False,
               before_request=None, **kwargs):
@@ -625,21 +628,63 @@ class BinanceExchange:
             if quantity > 0:
                 submit("algo", trigger, filters.quantity(quantity), self.config.working_type)
 
-    def start_stream(self, callback):
+    async def stream_updates(self, callback):
         if self.config.dry_run or not self.config.websocket_enabled:
             return
-        from binance import ThreadedWebsocketManager
-        self._websocket = ThreadedWebsocketManager(api_key=self.config.binance_api_key,
-                                                   api_secret=self.config.binance_api_secret,
-                                                   testnet=self.config.binance_testnet)
-        self._websocket.start()
-        self._websocket.start_futures_user_socket(callback=callback)
+        from binance import AsyncClient
+        from .user_stream import futures_user_socket
+
+        client = socket = None
+        phase = "startup"
+        observed_updates = degraded = False
+
+        async def close_resources():
+            # A failed handshake can still leave an initialized socket or session.
+            try:
+                if socket is not None:
+                    await asyncio.wait_for(socket.close(), timeout=_STREAM_CLOSE_TIMEOUT)
+            except Exception as error:
+                log.error("User-data websocket cleanup failed (%s)", type(error).__name__)
+            finally:
+                if client is not None:
+                    try:
+                        await client.close_connection()
+                    except Exception as error:
+                        log.error("User-data websocket client cleanup failed (%s)", type(error).__name__)
+
+        try:
+            # Own the async session before attempting the Futures listen-key request or handshake.
+            client = AsyncClient(self.config.binance_api_key, self.config.binance_api_secret,
+                                 testnet=self.config.binance_testnet, requests_params={"timeout": 10})
+            socket = futures_user_socket(client)
+            await socket.connect()
+            phase = "receive"
+            while True:
+                update = await socket.recv()
+                if not isinstance(update, dict):
+                    continue
+                if update.get("e") in ("error", "listenKeyExpired"):
+                    if not degraded:
+                        log.warning("User-data websocket degraded; REST polling continues")
+                    degraded = True
+                elif callback(update):
+                    if degraded:
+                        log.info("User-data websocket delivery recovered; REST polling continues")
+                    elif not observed_updates:
+                        log.info("User-data websocket updates observed; REST polling continues")
+                    observed_updates = True
+                    degraded = False
+        except Exception as error:
+            log.warning("User-data websocket %s failed (%s); protection monitoring uses REST polling only",
+                        phase, type(error).__name__)
+        finally:
+            cleanup = asyncio.create_task(close_resources())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
 
     def close(self):
-        try:
-            if self._websocket:
-                self._websocket.stop()
-                self._websocket.join(timeout=10)
-        finally:
-            with self._request_lock:
-                self.client.close_connection()
+        with self._request_lock:
+            self.client.close_connection()

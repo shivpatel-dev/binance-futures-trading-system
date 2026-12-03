@@ -744,8 +744,10 @@ class TradingService:
 
     def on_user_update(self, message):
         # Websocket is a wakeup hint, never a second order-writing path.
-        if message.get("e") in {"ORDER_TRADE_UPDATE", "ACCOUNT_UPDATE", "ALGO_UPDATE"}:
-            self.wake.set()
+        if message.get("e") not in ("ORDER_TRADE_UPDATE", "ACCOUNT_UPDATE", "ALGO_UPDATE"):
+            return False
+        self.wake.set()
+        return True
 
     def monitor_once(self):
         with self._lock:
@@ -771,7 +773,10 @@ class TradingService:
                     continue
                 self._try_cleanup(symbol)
 
-    def monitor(self):
+    def monitor(self, on_ready=lambda: None):
+        # Exercise the polling path in the monitor thread before allowing entries.
+        self.monitor_once()
+        on_ready()
         while not self.stop.is_set():
             self.wake.wait(5)
             self.wake.clear()

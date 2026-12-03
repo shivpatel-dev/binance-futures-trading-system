@@ -10,14 +10,37 @@ log = logging.getLogger(__name__)
 
 
 class MessagePipeline:
-    def __init__(self, config, symbols, dispatch, notify=lambda message: None, *, clock=time.time):
+    def __init__(self, config, symbols, dispatch, notify=lambda message: None, *, clock=time.time,
+                 initially_ready=True):
         self.config, self.symbols, self.dispatch = config, symbols, dispatch
         self.notify, self.clock = notify, clock
         self._seen, self._dispatched = {}, {}
         self._lock = threading.Lock()
+        self._admission_lock = threading.Lock()
+        self._ready = initially_ready
+        self._closed = False
+
+    @property
+    def ready(self):
+        with self._admission_lock:
+            return self._ready
+
+    def open_admission(self):
+        with self._admission_lock:
+            if self._closed:
+                return False
+            self._ready = True
+            return True
+
+    def close_admission(self):
+        with self._admission_lock:
+            was_ready = self._ready
+            self._closed = True
+            self._ready = False
+            return was_ready
 
     def process(self, chat_id, message_id, text, created_at, *, edited=False, revision=0):
-        if chat_id != self.config.telegram_channel_id or not text or not text.strip():
+        if not self.ready or chat_id != self.config.telegram_channel_id or not text or not text.strip():
             return False
         now = self.clock()
         if edited and now - created_at > 300:
@@ -44,11 +67,16 @@ class MessagePipeline:
                 if signal.symbol not in self.symbols():
                     self.notify(f"[{signal.symbol}] Unavailable in configured environment")
                     return False
-                self.dispatch(signal)
+                # A monitor failure can close admission during symbol lookup.
+                with self._admission_lock:
+                    if not self._ready:
+                        self._seen.pop(key, None)
+                        return False
+                    self.dispatch(signal)
+                    self._dispatched[identity] = now
             except Exception:
                 self._seen.pop(key, None)
                 raise
-            self._dispatched[identity] = now
             return True
 
 
@@ -80,6 +108,8 @@ def register_handlers(client, pipeline, channel):
     from telethon import events
 
     async def handle(event):
+        if not pipeline.ready:
+            return
         try:
             edited = isinstance(event, events.MessageEdited.Event)
             date = event.message.edit_date if edited else event.message.date
