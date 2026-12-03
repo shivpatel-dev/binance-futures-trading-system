@@ -16,9 +16,10 @@ class MessagePipeline:
         self.notify, self.clock = notify, clock
         self._seen, self._dispatched = {}, {}
         self._lock = threading.Lock()
-        self._admission_lock = threading.Lock()
+        self._admission_lock = threading.Condition()
         self._ready = initially_ready
         self._closed = False
+        self._processing = 0
 
     @property
     def ready(self):
@@ -39,9 +40,26 @@ class MessagePipeline:
             self._ready = False
             return was_ready
 
+    def wait_for_idle(self):
+        with self._admission_lock:
+            self._admission_lock.wait_for(lambda: self._processing == 0)
+
     def process(self, chat_id, message_id, text, created_at, *, edited=False, revision=0):
-        if not self.ready or chat_id != self.config.telegram_channel_id or not text or not text.strip():
+        if chat_id != self.config.telegram_channel_id or not text or not text.strip():
             return False
+        with self._admission_lock:
+            if not self._ready:
+                return False
+            self._processing += 1
+        try:
+            return self._process(chat_id, message_id, text, created_at, edited, revision)
+        finally:
+            with self._admission_lock:
+                self._processing -= 1
+                if not self._processing:
+                    self._admission_lock.notify_all()
+
+    def _process(self, chat_id, message_id, text, created_at, edited, revision):
         now = self.clock()
         if edited and now - created_at > 300:
             return False
