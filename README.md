@@ -77,13 +77,21 @@ All supported variables are listed in `.env.example`. Key settings:
 | `ORDER_LIFETIME_SEC` | Range wait and initial fill-confirmation window |
 | `PARTIAL_POLICY` | `ATTACH_AND_CANCEL` only; partial entries are canceled, re-read, then protected |
 | `WORKING_TYPE` | `MARK_PRICE` or `CONTRACT_PRICE` for stop trigger |
-| `WEBSOCKET_ENABLED` | User-data wakeups outside dry-run; polling remains available |
+| `WEBSOCKET_ENABLED` | Optional user-data wakeups outside dry-run. Set `false` for REST polling only. |
 | `ALERT_ENABLED`, `ALERT_TARGET`, `VERBOSE_ALERTS` | Optional Telegram notifications and extra decision messages |
 | `PROBE_SYMBOLS` | Optional comma-separated symbols to inspect at startup |
 | `LOG_LEVEL`, `LOG_FILE` | Local runtime logging; default `INFO`, `bot.log` |
 | `DUMP_IGNORED`, `DUMP_IGNORED_TO_ME` | Opt-in private raw-message diagnostics; disabled by default |
 
 Minimum quantity/notional constraints may increase requested size, rounded upward to the quantity step. TP is a closing GTC limit; SL is a close-position stop-market with quantity fallback only for explicit incompatible-parameter rejection. Hedge orders omit unsupported `reduceOnly`. Signal-provided TP/SL values are parsed for compatibility, but the fixed configured percentage strategy determines actual protection.
+
+## Startup readiness and polling-only operation
+
+Signal admission opens after Binance position-mode validation, any configured symbol probes, and the protection monitor's first polling pass. The initial pass may have no orders to reconcile. Messages handled before readiness are dropped before entering the deduplication cache. A later delivery goes through the usual freshness and deduplication rules. Failed validation or monitor initialization aborts startup. A known runtime monitor failure closes admission and initiates disconnect and shutdown.
+
+REST polling starts independently of the optional user-data websocket. Disabling the websocket is logged as polling-only operation. A failed websocket startup is logged and triggers cleanup while polling continues. Cleanup cancels the SDK reader and keepalive tasks, bounds graceful websocket closure, and aborts the transport if graceful closure is interrupted. Async client session cleanup runs even if socket closure is cancelled. Reported websocket errors put the runtime in degraded operation. After a recoverable interruption, the next recognized user-data update is the evidence for logging resumed delivery. User-data updates only wake the existing monitor. Quiet streams provide no delivery evidence. If the SDK stream stops, the application continues polling until shutdown.
+
+Dry-run opens signal admission after exchange validation and configured probes for simulated execution. It skips the protection monitor and websocket, and exchange mutation guards stay in effect.
 
 ## Signals and preserved behavior
 

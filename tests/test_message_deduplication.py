@@ -1,5 +1,6 @@
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import pytest
 from binance_bot.config import Config
 from binance_bot.telegram import MessagePipeline
@@ -52,3 +53,35 @@ def test_symbol_query_failure_is_not_unavailable_symbol():
         processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
     processor.symbols = lambda: {"BTCUSDT"}
     assert processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
+
+
+def test_closing_admission_during_symbol_lookup_prevents_dispatch():
+    processor, dispatched = pipeline()
+    looking_up, release = Event(), Event()
+
+    def lookup():
+        looking_up.set()
+        assert release.wait(5)
+        return {"BTCUSDT"}
+
+    processor.symbols = lookup
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delivery = pool.submit(processor.process, -123, 1, "long BTCUSDT entry CMP", 900)
+        try:
+            assert looking_up.wait(5)
+            assert processor.close_admission()
+        finally:
+            release.set()
+        assert not delivery.result(timeout=5)
+
+    assert not dispatched
+    assert not processor._dispatched
+    assert not processor._seen
+
+
+def test_startup_failure_cannot_be_overridden_by_late_readiness():
+    processor = MessagePipeline(replace(Config(), telegram_channel_id=-123), lambda: {"BTCUSDT"},
+                                pytest.fail, initially_ready=False)
+    assert not processor.close_admission()
+    assert not processor.open_admission()
+    assert not processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
