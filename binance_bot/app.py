@@ -1,9 +1,10 @@
 """Explicit startup/shutdown; --check-config validates without external clients."""
 import argparse
 import asyncio
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 import logging
 import threading
+from .admission import TradingAdmission, TradingWorkers
 from .config import Config
 from .exchange import BinanceExchange
 from .telegram import MessagePipeline, TelegramNotifier, register_handlers
@@ -40,14 +41,6 @@ async def run(config):
     telegram_stop_requested = False
     monitor_failure = Future()
     monitor_failure_message = "Protection monitor initialization failed"
-
-    def report_failure(future):
-        if not future.cancelled() and future.exception() is not None:
-            log.error("Trading worker failed (%s)", type(future.exception()).__name__)
-            notifier("Trading worker failed; inspect runtime state before further trading")
-
-    def dispatch(signal):
-        workers.submit(service.execute, signal).add_done_callback(report_failure)
 
     def begin_shutdown():
         if pipeline is not None:
@@ -87,12 +80,13 @@ async def run(config):
 
     try:
         client = TelegramClient(config.telegram_session, config.telegram_api_id, config.telegram_api_hash)
-        workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="trading")
+        workers = TradingWorkers()
         notifier = TelegramNotifier(client, loop, config)
         service = TradingService(config, exchange, notifier)
         await client.start(phone=config.telegram_phone)
         channel = await client.get_entity(config.telegram_channel_id)
-        pipeline = MessagePipeline(config, exchange.symbols, dispatch, notifier, initially_ready=False)
+        admission = TradingAdmission(workers, service.execute, notifier)
+        pipeline = MessagePipeline(config, exchange.symbols, admission, notifier)
         register_handlers(client, pipeline, channel)
         await _finish_before_cancel(asyncio.to_thread(exchange.dual_side))
         for symbol in config.probe_symbols.split(","):
@@ -101,6 +95,7 @@ async def run(config):
                 available = symbol in await _finish_before_cancel(asyncio.to_thread(exchange.symbols))
                 price = await _finish_before_cancel(asyncio.to_thread(exchange.mark_price, symbol)) if available else None
                 log.info("Probe %s available=%s mark=%s", symbol, available, price)
+        await _finish_before_cancel(asyncio.to_thread(workers.start))
         if not config.dry_run:
             monitor_started = loop.create_future()
 

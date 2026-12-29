@@ -1,6 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, current_thread
+from threading import Barrier, Event, current_thread
 from unittest.mock import Mock
 
 import pytest
@@ -239,20 +239,30 @@ def test_shutdown_during_fill_query_preserves_fill_and_ownership_conflict(shutdo
     sdk.futures_get_order.assert_called_once()
     sdk.close_connection.assert_called_once()
 
-def test_shutdown_cancels_queued_workers_before_disconnect(monkeypatch, shutdown_runtime):
+def test_shutdown_cancels_queued_workers_before_disconnect(monkeypatch, shutdown_runtime, caplog):
     from binance_bot import app
 
     clients, _ = shutdown_runtime
+    clients.rest.futures_exchange_info.return_value["symbols"].append({"symbol": "ETHUSDT"})
     started, release = Event(), Event()
     futures = []
     executed = Mock()
 
-    class SingleWorker(ThreadPoolExecutor):
-        def __init__(self, **_):
-            super().__init__(max_workers=1)
+    class OneAvailableWorker(app.TradingWorkers):
+        def start(self):
+            super().start()
+            occupied = Barrier(4, timeout=5)
 
-        def submit(self, *args):
-            future = super().submit(*args)
+            def hold_worker():
+                occupied.wait()
+                assert release.wait(5)
+
+            for _ in range(3):
+                super().handoff(hold_worker)
+            occupied.wait()
+
+        def handoff(self, *args):
+            future = super().handoff(*args)
             futures.append(future)
             return future
 
@@ -261,14 +271,14 @@ def test_shutdown_cancels_queued_workers_before_disconnect(monkeypatch, shutdown
         started.set()
         assert release.wait(5)
 
-    monkeypatch.setattr(app, "ThreadPoolExecutor", SingleWorker)
+    monkeypatch.setattr(app, "TradingWorkers", OneAvailableWorker)
     monkeypatch.setattr(TradingService, "execute", execute)
 
     async def scenario():
         async def running():
             await deliver(clients.telegram)
             assert await asyncio.to_thread(started.wait, 5)
-            await deliver(clients.telegram, message_id=2)
+            await deliver(clients.telegram, message_id=2, text="long ETHUSDT entry CMP")
             assert len(futures) == 2 and not futures[1].done()
 
         async def disconnect():
@@ -284,6 +294,8 @@ def test_shutdown_cancels_queued_workers_before_disconnect(monkeypatch, shutdown
 
     asyncio.run(scenario())
     executed.assert_called_once()
+    assert executed.call_args.args[0].symbol == "BTCUSDT"
+    assert caplog.text.count("[ETHUSDT] Trading task canceled before execution") == 1
     clients.rest.close_connection.assert_called_once()
 
 

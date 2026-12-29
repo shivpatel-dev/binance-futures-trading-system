@@ -5,11 +5,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 import pytest
 from unittest.mock import Mock, AsyncMock, call
 
+from binance_bot.admission import TradingAdmission, TradingWorkers
 from binance_bot.config import Config
 from binance_bot.app import run
 from binance_bot.exchange import ExchangeError
@@ -32,7 +33,7 @@ threading.Thread.start = forbidden
 binance.client.Client = forbidden
 telethon.TelegramClient = forbidden
 logging.basicConfig = forbidden
-for module in ("config", "models", "signal_parser", "exchange", "trading", "telegram", "app"):
+for module in ("config", "models", "signal_parser", "exchange", "trading", "admission", "telegram", "app"):
     importlib.import_module("binance_bot." + module)
 importlib.import_module("binance_futures_bot")
 '''
@@ -57,8 +58,14 @@ def test_offline_dry_run_message_to_trade_flow():
     config = replace(Config(), telegram_channel_id=-123)
     exchange, alerts = FakeExchange(), []
     service = TradingService(config, exchange, alerts.append)
-    pipeline = MessagePipeline(config, exchange.symbols, service.execute, clock=lambda: 100)
-    assert pipeline.process(-123, 1, "Long Setup BTCUSDT Entry CMP", 100)
+    workers = TradingWorkers()
+    try:
+        workers.start()
+        admission = TradingAdmission(workers, service.execute, alerts.append, initially_ready=True)
+        pipeline = MessagePipeline(config, exchange.symbols, admission, clock=lambda: 100)
+        assert pipeline.process(-123, 1, "Long Setup BTCUSDT Entry CMP", 100)
+    finally:
+        workers.shutdown()
     assert "DRY_RUN" in alerts[0]
     assert not exchange.created and not exchange.protections
 
@@ -94,9 +101,9 @@ def make_runtime_clients(monkeypatch):
                            stream_factory=stream_factory, socket_factory=socket_factory)
 
 
-async def deliver(telegram, message_id=1):
+async def deliver(telegram, message_id=1, text="long BTCUSDT entry CMP"):
     handle = telegram.add_event_handler.call_args_list[0].args[0]
-    await handle(SimpleNamespace(chat_id=-123, id=message_id, raw_text="long BTCUSDT entry CMP",
+    await handle(SimpleNamespace(chat_id=-123, id=message_id, raw_text=text,
                                  message=SimpleNamespace(date=datetime.now(timezone.utc))))
 
 
@@ -205,7 +212,7 @@ def test_startup_failure_keeps_admission_closed_and_cleans_up(monkeypatch, runti
     release = Event()
     execute = Mock()
     workers = Mock()
-    monkeypatch.setattr(app, "ThreadPoolExecutor", Mock(return_value=workers))
+    monkeypatch.setattr(app, "TradingWorkers", Mock(return_value=workers))
     monkeypatch.setattr(TradingService, "execute", execute)
 
     def fail(result=None):
@@ -242,7 +249,7 @@ def test_startup_failure_keeps_admission_closed_and_cleans_up(monkeypatch, runti
 
     asyncio.run(scenario())
     execute.assert_not_called()
-    workers.submit.assert_not_called()
+    workers.handoff.assert_not_called()
     assert workers.shutdown.call_args_list == [
         call(wait=False, cancel_futures=True), call(wait=True, cancel_futures=True),
     ]
@@ -252,6 +259,81 @@ def test_startup_failure_keeps_admission_closed_and_cleans_up(monkeypatch, runti
     clients.stream_factory.assert_not_called()
     if phase == "monitor thread":
         thread.join.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["first", "third", "timeout"])
+def test_trading_worker_initialization_failure_aborts_and_joins(monkeypatch, runtime_clients, failure, caplog):
+    from binance_bot import admission
+
+    started = []
+    start = Thread.start
+
+    def start_thread(thread):
+        if thread.name.startswith("trading_"):
+            if failure == "first" or (failure == "third" and len(started) == 2):
+                raise RuntimeError("synthetic-private-worker-error")
+            started.append(thread)
+        start(thread)
+
+    if failure == "timeout":
+        # The first participant cannot complete a five-party rendezvous by itself.
+        monkeypatch.setattr(admission, "_STARTUP_TIMEOUT", 0)
+    monkeypatch.setattr(Thread, "start", start_thread)
+    open_admission = Mock()
+    monitor = Mock()
+    monkeypatch.setattr(MessagePipeline, "open_admission", open_admission)
+    monkeypatch.setattr(TradingService, "monitor", monitor)
+    reason = "BrokenBarrierError" if failure == "timeout" else "RuntimeError"
+    with pytest.raises(RuntimeError, match=rf"^Trading worker initialization failed \({reason}\)$"):
+        asyncio.run(asyncio.wait_for(run(Config(dry_run=False)), 5))
+    if failure == "third":
+        assert len(started) == 2
+    assert all(not thread.is_alive() for thread in started)
+    open_admission.assert_not_called()
+    monitor.assert_not_called()
+    runtime_clients.telegram.run_until_disconnected.assert_not_awaited()
+    runtime_clients.telegram.disconnect.assert_awaited_once()
+    runtime_clients.rest.close_connection.assert_called_once()
+    assert "synthetic-private" not in caplog.text
+
+
+def test_cancellation_during_worker_startup_drains_before_teardown(monkeypatch, runtime_clients):
+    release = Event()
+    worker = TradingWorkers._worker
+    started = []
+    execute = Mock()
+    monkeypatch.setattr(TradingService, "execute", execute)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        initializing = asyncio.Event()
+
+        def pause(workers):
+            started.append(current_thread())
+            loop.call_soon_threadsafe(initializing.set)
+            assert release.wait(5)
+            worker(workers)
+
+        monkeypatch.setattr(TradingWorkers, "_worker", pause)
+        runtime = asyncio.create_task(run(Config(dry_run=True, telegram_channel_id=-123)))
+        try:
+            await asyncio.wait_for(initializing.wait(), 5)
+            await deliver(runtime_clients.telegram)
+            runtime.cancel()
+            await asyncio.sleep(0)
+            runtime_clients.telegram.disconnect.assert_not_awaited()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(runtime, 5)
+
+    asyncio.run(scenario())
+    assert len(started) == 4 and all(not thread.is_alive() for thread in started)
+    execute.assert_not_called()
+    runtime_clients.rest.futures_exchange_info.assert_not_called()
+    runtime_clients.telegram.run_until_disconnected.assert_not_awaited()
+    runtime_clients.telegram.disconnect.assert_awaited_once()
+    runtime_clients.rest.close_connection.assert_called_once()
 
 
 @pytest.mark.parametrize("stream_state", ["disabled", "client failure", "socket factory failure",
@@ -566,13 +648,13 @@ def test_monitor_failure_during_shutdown_survives_teardown(monkeypatch, runtime_
     if cleanup_fault == "telegram":
         clients.telegram.disconnect.side_effect = OSError("synthetic sensitive cleanup failure")
     elif cleanup_fault == "workers":
-        class FailingWorkers(app.ThreadPoolExecutor):
+        class FailingWorkers(app.TradingWorkers):
             def shutdown(self, wait=True, *, cancel_futures=False):
                 super().shutdown(wait=wait, cancel_futures=cancel_futures)
                 if wait:
                     raise OSError("synthetic sensitive cleanup failure")
 
-        monkeypatch.setattr(app, "ThreadPoolExecutor", FailingWorkers)
+        monkeypatch.setattr(app, "TradingWorkers", FailingWorkers)
     clients.rest.close_connection.side_effect = close_rest
     monkeypatch.setattr(MessagePipeline, "wait_for_idle", drain_pipeline)
     monkeypatch.setattr(TradingService, "reconcile_shutdown", reconcile)

@@ -1,16 +1,22 @@
 from dataclasses import replace
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Barrier, Event
+from unittest.mock import Mock
 import pytest
+from binance_bot.admission import TradingAdmission
 from binance_bot.config import Config
 from binance_bot.telegram import MessagePipeline
 
 
-def pipeline():
-    dispatched = []
+def pipeline(*, initially_ready=True):
+    workers = Mock()
+    completed = Future()
+    completed.set_result(None)
+    workers.handoff.return_value = completed
+    admission = TradingAdmission(workers, pytest.fail, pytest.fail, initially_ready=initially_ready)
     processor = MessagePipeline(replace(Config(), telegram_channel_id=-123), lambda: {"BTCUSDT"},
-                                dispatched.append, clock=lambda: 1000)
-    return processor, dispatched
+                                admission, clock=lambda: 1000)
+    return processor, workers.handoff.call_args_list
 
 
 def test_duplicate_and_edit_after_trade_do_not_dispatch_twice():
@@ -42,6 +48,35 @@ def test_concurrent_deliveries_dispatch_once():
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda _: processor.process(-123, 1, "long BTCUSDT entry CMP", 900), range(20)))
     assert sum(results) == 1 and len(dispatched) == 1
+
+
+def test_concurrent_original_and_revisions_share_identity_across_symbols():
+    processor, dispatched = pipeline()
+    processor.symbols = lambda: {"BTCUSDT", "ETHUSDT"}
+    start = Barrier(4)
+
+    def deliver(revision):
+        start.wait(5)
+        symbol = "ETHUSDT" if revision else "BTCUSDT"
+        return processor.process(-123, 1, f"long {symbol} entry CMP", 900,
+                                 edited=bool(revision), revision=revision)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(deliver, [0, 950, 951, 951], timeout=5)) == 1
+    assert len(dispatched) == 1
+
+
+def test_edit_deadline_and_dispatch_cache_expire_independently():
+    processor, dispatched = pipeline()
+    args = (-123, 1, "long BTCUSDT entry CMP", 700)
+    assert processor.process(*args, edited=True, revision=1000)
+    processor.clock = lambda: 1001
+    assert not processor.process(-123, 2, args[2], 700, edited=True, revision=1001)
+    processor.clock = lambda: 4599
+    assert not processor.process(*args)
+    processor.clock = lambda: 4600
+    assert processor.process(*args)
+    assert len(dispatched) == 2
 
 
 def test_symbol_query_failure_is_not_unavailable_symbol():
@@ -80,8 +115,8 @@ def test_closing_admission_during_symbol_lookup_prevents_dispatch():
 
 
 def test_startup_failure_cannot_be_overridden_by_late_readiness():
-    processor = MessagePipeline(replace(Config(), telegram_channel_id=-123), lambda: {"BTCUSDT"},
-                                pytest.fail, initially_ready=False)
+    processor, dispatched = pipeline(initially_ready=False)
     assert not processor.close_admission()
     assert not processor.open_admission()
     assert not processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
+    assert not dispatched

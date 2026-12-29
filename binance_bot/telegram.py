@@ -4,64 +4,54 @@ import logging
 from pathlib import Path
 import threading
 import time
+from .admission import Admission
 from .signal_parser import parse_signal
 
 log = logging.getLogger(__name__)
 
 
 class MessagePipeline:
-    def __init__(self, config, symbols, dispatch, notify=lambda message: None, *, clock=time.time,
-                 initially_ready=True):
-        self.config, self.symbols, self.dispatch = config, symbols, dispatch
+    def __init__(self, config, symbols, admission, notify=lambda message: None, *, clock=time.time):
+        self.config, self.symbols, self.admission = config, symbols, admission
         self.notify, self.clock = notify, clock
         self._seen, self._dispatched = {}, {}
         self._lock = threading.Lock()
-        self._admission_lock = threading.Condition()
-        self._ready = initially_ready
-        self._closed = False
+        self._idle = threading.Condition()
         self._processing = 0
 
     @property
     def ready(self):
-        with self._admission_lock:
-            return self._ready
+        return self.admission.ready
 
     def open_admission(self):
-        with self._admission_lock:
-            if self._closed:
-                return False
-            self._ready = True
-            return True
+        return self.admission.open()
 
     def close_admission(self):
-        with self._admission_lock:
-            was_ready = self._ready
-            self._closed = True
-            self._ready = False
-            return was_ready
+        return self.admission.close()
 
     def wait_for_idle(self):
-        with self._admission_lock:
-            self._admission_lock.wait_for(lambda: self._processing == 0)
+        with self._idle:
+            self._idle.wait_for(lambda: self._processing == 0)
 
     def process(self, chat_id, message_id, text, created_at, *, edited=False, revision=0):
         if chat_id != self.config.telegram_channel_id or not text or not text.strip():
             return False
-        with self._admission_lock:
-            if not self._ready:
+        with self._idle:
+            if not self.ready:
                 return False
             self._processing += 1
         try:
             return self._process(chat_id, message_id, text, created_at, edited, revision)
         finally:
-            with self._admission_lock:
+            with self._idle:
                 self._processing -= 1
                 if not self._processing:
-                    self._admission_lock.notify_all()
+                    self._idle.notify_all()
 
     def _process(self, chat_id, message_id, text, created_at, edited, revision):
         now = self.clock()
         if edited and now - created_at > 300:
+            log.info("Ignored expired message edit")
             return False
         identity = (chat_id, message_id)
         key = (*identity, revision if edited else 0)
@@ -85,16 +75,15 @@ class MessagePipeline:
                 if signal.symbol not in self.symbols():
                     self.notify(f"[{signal.symbol}] Unavailable in configured environment")
                     return False
-                # A monitor failure can close admission during symbol lookup.
-                with self._admission_lock:
-                    if not self._ready:
-                        self._seen.pop(key, None)
-                        return False
-                    self.dispatch(signal)
-                    self._dispatched[identity] = now
-            except Exception:
+                outcome = self.admission.submit(signal)
+            except BaseException:
                 self._seen.pop(key, None)
                 raise
+            if outcome is not Admission.ACCEPTED:
+                self._seen.pop(key, None)
+                log.warning("[%s] Trading dispatch rejected (%s)", signal.symbol, outcome.value)
+                return False
+            self._dispatched[identity] = now
             return True
 
 
