@@ -10,7 +10,7 @@ The system accepts LONG/SHORT signals, waits for the requested entry conditions,
 Telegram new/edited message
   -> message extraction / deduplication / edit policy
   -> pure signal parser -> environment symbol validation
-  -> trading service -> Binance exchange adapter
+  -> trading work admission -> trading service -> Binance exchange adapter
   -> market entry / filled-price protection / monitoring / flat cleanup
 ```
 
@@ -20,6 +20,7 @@ Telegram new/edited message
 - `exchange.py`: python-binance transport, retries, filters, positions, orders and websocket lifecycle.
 - `trading.py`: entry decisions, fill reconciliation, protection verification and cleanup.
 - `telegram.py`: one pipeline for new/edited messages; thread-safe notification dispatch.
+- `admission.py`: readiness, per-symbol and global trading limits, and worker completion reporting.
 - `app.py`: configuration, logging, clients, bounded trading worker pool, monitor and shutdown.
 - `binance_futures_bot.py`: compatibility launcher only.
 
@@ -87,15 +88,27 @@ Minimum quantity/notional constraints may increase requested size, rounded upwar
 
 ## Startup readiness and polling-only operation
 
-Signal admission opens after Binance position-mode validation, any configured symbol probes, and the protection monitor's first polling pass. The initial pass may have no orders to reconcile. Messages handled before readiness are dropped before entering the deduplication cache. A later delivery goes through the usual freshness and deduplication rules. Failed validation or monitor initialization aborts startup. A fatal monitor exception or a monitor return before shutdown closes admission and initiates shutdown. The launcher exits with status 1 after teardown, including when the monitor fails during an ordinary disconnect or Ctrl+C. Ordinary disconnect and Ctrl+C exit successfully when shutdown completes without a fatal failure. Monitor failure logs include the exception type or unexpected exit reason. [Issue #31](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/31)
+After Binance position-mode validation and any configured symbol probes, the runtime starts all four trading workers before opening signal admission. The workers and startup coordinator must reach the same readiness barrier within its five-second wait limit. Initialization runs off the event loop. A worker startup error or readiness timeout aborts startup, releases any waiting workers and joins the pool during teardown.
+
+When dry run is disabled, admission also waits for the protection monitor's first polling pass. The initial pass may have no orders to reconcile. Messages handled before readiness are dropped before entering the deduplication cache. A later delivery goes through the usual freshness and deduplication rules. Failed validation or monitor initialization aborts startup. A fatal monitor exception or a monitor return before shutdown closes admission and initiates shutdown. The launcher exits with status 1 after teardown, including when the monitor fails during an ordinary disconnect or Ctrl+C. Ordinary disconnect and Ctrl+C exit successfully when shutdown completes without a fatal failure. Monitor failure logs include the exception type or unexpected exit reason. [Issue #31](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/31)
 
 REST polling starts independently of the optional user-data websocket. Disabling the websocket is logged as polling-only operation. A failed websocket startup is logged and triggers cleanup while polling continues. Cleanup cancels the SDK reader and keepalive tasks, bounds graceful websocket closure, and aborts the transport if graceful closure is interrupted. Async client session cleanup runs even if socket closure is cancelled. Reported websocket errors put the runtime in degraded operation. After a recoverable interruption, the next recognized user-data update is the evidence for logging resumed delivery. User-data updates only wake the existing monitor. Quiet streams provide no delivery evidence. If the SDK stream stops, the application continues polling until shutdown.
 
-Dry-run opens signal admission after exchange validation and configured probes for simulated execution. It skips the protection monitor and websocket, and exchange mutation guards stay in effect.
+Dry run uses the same four workers for simulated execution. It skips the protection monitor and websocket, and exchange mutation guards stay in effect.
+
+## Trading work admission
+
+After symbol validation, the runtime reserves one of four trading slots and the normalized symbol together. Each symbol can occupy only one slot, across both LONG and SHORT signals. The limit includes work being submitted, waiting to start, and running. For example, a BTC entry range wait leaves three slots for other symbols. A second BTC signal is rejected immediately. Four distinct range waits can still occupy all four workers.
+
+The local log distinguishes a busy symbol, exhausted capacity, and admission closing during dispatch. Rejected signals do not wait for a slot or enter a retry queue. A rejection or failed executor submission leaves the same message revision eligible on a later delivery. The runtime never automatically replays rejected or canceled signals.
+
+The executor receives only the four worker loops at startup. During operation, workers take reserved signals from a bounded list of pending calls. Pending and running calls share the same four slots. If handing off a signal fails, the runtime removes any pending call under the worker lock and releases the symbol and slot immediately. A worker that already took a call needs confirmation of successful dispatch before trading. A transient submission failure leaves all slots reusable without restarting the runtime.
+
+Accepted dispatch means the runtime handed the task to the trading workers. Execution can still time out, fail, be canceled before it starts, or skip entry under the trading service's ownership checks. Each outcome frees the worker slot. The service can retain a symbol's trade lifecycle after the worker finishes. The four-task limit applies to trading work only. Telegram event handling and symbol lookup can still be delayed, and the shared SDK request lock can delay workers and the monitor.
 
 ## Shutdown and operator handoff
 
-Shutdown closes signal admission and revokes authorization for leverage changes, new entries, entry cancellations, and protection cleanup cancellations. The exchange adapter checks authorization after acquiring the synchronous SDK request lock, immediately before invoking the SDK. A request that obtained authorization before shutdown may finish. Its identity and any validated response or execution evidence stay with the reserved lifecycle. A denied request never reaches the SDK or counts as an ambiguous submission. Shutdown cancels queued trading work and wakes range and fill waits.
+Shutdown closes signal admission and revokes authorization for leverage changes, new entries, entry cancellations, and protection cleanup cancellations. The exchange adapter checks authorization after acquiring the synchronous SDK request lock, immediately before invoking the SDK. A request that obtained authorization before shutdown may finish. Its identity and any validated response or execution evidence stay with the reserved lifecycle. A denied request never reaches the SDK or counts as an ambiguous submission. Shutdown cancels submitted trading work that has yet to start, logs each cancellation with its symbol, and wakes range and fill waits.
 
 The runtime drains active workers, the polling monitor, and message processing that may still use REST. It then makes one final reconciliation pass over retained symbols while the REST session is available. The pass uses only currently eligible operations under the existing attempt limits, cooldowns, and 600-second protection repair deadline. It uses the original order identity and existing transient read retries. It starts no new entry or cancellation, waits for no cooldown, and can still attach or verify protection for an attributable terminal fill under the normal ownership, coverage, and deadline checks. Shutdown leaves open positions and protection orders in place. The runtime waits for dependent work and websocket cleanup before closing REST.
 
@@ -114,7 +127,7 @@ The parser retains LONG/SHORT, setup spelling variants, slash/hyphen/space symbo
 
 CMP enters at market immediately; ranges wait for the mark to fall inside inclusive bounds. Single-price messages retain the actual old runtime behavior: an exact-price range. The old ±0.3% branch was unreachable for parser-produced signals and has been removed, rather than silently changing entry rules.
 
-The old registered handler bypassed the separate dedupe/validation handlers. The unified policy now dispatches a message at most once within its one-hour cache: duplicates and edits after successful dispatch are ignored. An edit may complete a previously rejected/incomplete signal within five minutes of original creation. New and edited messages receive identical symbol checks. The cache is in memory and resets on restart.
+The pipeline suppresses duplicates and edits for one hour after accepting a message for dispatch, even if the task later fails or is canceled. An edit can complete an incomplete signal within five minutes of original creation. New and edited messages receive identical symbol checks. The cache is in memory and resets on restart.
 
 ## Tests
 
