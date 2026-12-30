@@ -27,9 +27,17 @@ Stop-loss uses a conditional algo `STOP_MARKET` with `algoStatus: NEW`. Its `tri
 | Inadequate | The owned order is visible but has incompatible coverage or settings. The service reports the leg and leaves that order in place. |
 | Unknown | Evidence is unavailable, invalid, contradictory, transitional, or unresolved. The service defers protection writes and retains the symbol reservation when reconciliation remains unresolved. |
 
+## Monitoring schedule and deferral
+
+The single monitor runs an initial pass before trading admission opens. After each pass it waits up to five seconds for a websocket wakeup or shutdown. Each ordinary pass takes a snapshot of the active contexts and tries each symbol's lifecycle lock once without waiting. A worker waiting for entry confirmation can hold that lock. The monitor skips busy symbols and continues through the snapshot, even when every symbol is busy. After acquiring a lock it checks that the same context is still active before reconciling, verifying protection, or cleaning up.
+
+A skipped check provides no new evidence and consumes no attempts. The reservation and unresolved state stay intact. Later passes reconsider the symbol while cooldowns and the original repair deadline continue to run. If the deadline passes during contention, the next check can record expiry and reconcile outstanding identities but cannot reopen repair.
+
+The polling interval sets no upper bound on check latency. Repeated contention can defer a symbol across passes. Checks still run sequentially, and shared SDK requests, external I/O, and read retries can delay other symbols. After workers and the monitor drain, final shutdown reconciliation takes each symbol lock with blocking acquisition. [Issue #35](https://github.com/shivpatel-dev/binance-futures-trading-system/issues/35)
+
 ## Monitoring expiry and operator handoff
 
-The service records the confirmed terminal entry quantity and usable average price before attempting protection. At that point it starts one 600-second monotonic repair window for the lifecycle. Failed or successful placement, subsequent monitor passes, targeted lookups, and websocket wakeups use the original deadline. The monitor keeps its five-second cadence and can also wake on websocket events. Each take-profit, stop-loss, and quantity fallback write checks the deadline at the SDK request boundary. A request already started may finish and contribute evidence.
+The service records the confirmed terminal entry quantity and usable average price before attempting protection. At that point it starts one 600-second monotonic repair window for the lifecycle. Failed or successful placement, subsequent monitor passes, targeted lookups, and websocket wakeups use the original deadline. Each take-profit, stop-loss, and quantity fallback write checks the deadline at the SDK request boundary. A request already started may finish and contribute evidence.
 
 Protection starts unverified. During the window, both legs must verify against positive attributable exposure in the same check for overall coverage to be verified. An inadequate leg, an unavailable or contradictory snapshot, or a position change that invalidates the earlier check leaves coverage unresolved. Flatness is evaluated for cleanup separately from protection coverage.
 

@@ -796,7 +796,12 @@ class TradingService:
             if self.stop.is_set():
                 return
             symbol = context.signal.symbol
-            with self._symbol_lock(symbol):
+            symbol_lock = self._symbol_lock(symbol)
+            if not symbol_lock.acquire(blocking=False):
+                # A worker may hold this lock throughout fill confirmation.
+                # Leave the lifecycle untouched for a later pass.
+                continue
+            try:
                 if self.stop.is_set():
                     return
                 with self._lock:
@@ -814,6 +819,8 @@ class TradingService:
                     self.alert(f"[{symbol}] Monitor state unknown. Cleanup deferred")
                     continue
                 self._try_cleanup(symbol)
+            finally:
+                symbol_lock.release()
 
     def monitor(self, on_ready=lambda: None):
         # Exercise the polling path in the monitor thread before allowing entries.
