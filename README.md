@@ -81,12 +81,20 @@ All supported variables are listed in `.env.example`. Key settings:
 | `PARTIAL_POLICY` | `ATTACH_AND_CANCEL` only; partial entries are canceled, re-read, then protected |
 | `WORKING_TYPE` | `MARK_PRICE` or `CONTRACT_PRICE` for stop trigger |
 | `WEBSOCKET_ENABLED` | Optional user-data wakeups outside dry-run. Set `false` for REST polling only. |
-| `ALERT_ENABLED`, `ALERT_TARGET`, `VERBOSE_ALERTS` | Optional Telegram notifications and extra decision messages |
+| `ALERT_ENABLED`, `ALERT_TARGET`, `VERBOSE_ALERTS` | Enable Telegram alerts, choose the ordinary recipient (`me`, username or numeric ID), and opt into extra decision messages |
 | `PROBE_SYMBOLS` | Optional comma-separated symbols to inspect at startup |
 | `LOG_LEVEL`, `LOG_FILE` | Local runtime logging; default `INFO`, `bot.log` |
-| `DUMP_IGNORED`, `DUMP_IGNORED_TO_ME` | Opt-in private raw-message diagnostics; disabled by default |
+| `DUMP_IGNORED`, `DUMP_IGNORED_TO_ME` | Local sampling and optional forwarding to Saved Messages. Both default to `false`. |
 
 Minimum quantity/notional constraints may increase requested size, rounded upward to the quantity step. TP is a closing GTC limit; SL is a close-position stop-market with quantity fallback only for explicit incompatible-parameter rejection. Hedge orders omit unsupported `reduceOnly`. Signal-provided TP/SL values are parsed for compatibility, but the fixed configured percentage strategy determines actual protection.
+
+### Ignored-message privacy
+
+When the parser finds no complete signal, `DUMP_IGNORED=true` appends the full message in plaintext to `ignored_samples.log` in the working directory. This works even with alerts disabled. Restrict access to the file and its backups. Disabling sampling leaves existing copies in place.
+
+Forwarding requires `DUMP_IGNORED=true`, `DUMP_IGNORED_TO_ME=true` and `ALERT_ENABLED=true`. After a successful file write, the application sends up to the first 3,000 characters as plain text with link previews disabled, exclusively to the authenticated Telegram account's Saved Messages (`me`). `ALERT_TARGET` cannot redirect the sample. If writing, scheduling or delivery fails, the application logs a warning without the sample or exception details and never retries through ordinary alerts.
+
+With alerts and `VERBOSE_ALERTS` enabled, the ordinary recipient gets a separate generic notice that the message lacked a complete signal. That notice contains no message text.
 
 ## Startup readiness and polling-only operation
 

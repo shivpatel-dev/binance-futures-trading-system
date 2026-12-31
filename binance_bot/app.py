@@ -86,7 +86,8 @@ async def run(config):
         await client.start(phone=config.telegram_phone)
         channel = await client.get_entity(config.telegram_channel_id)
         admission = TradingAdmission(workers, service.execute, notifier)
-        pipeline = MessagePipeline(config, exchange.symbols, admission, notifier)
+        pipeline = MessagePipeline(config, exchange.symbols, admission, notifier,
+                                   send_ignored_sample=notifier.send_ignored_sample)
         register_handlers(client, pipeline, channel)
         await _finish_before_cancel(asyncio.to_thread(exchange.dual_side))
         for symbol in config.probe_symbols.split(","):

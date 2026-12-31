@@ -11,9 +11,11 @@ log = logging.getLogger(__name__)
 
 
 class MessagePipeline:
-    def __init__(self, config, symbols, admission, notify=lambda message: None, *, clock=time.time):
+    def __init__(self, config, symbols, admission, notify=lambda message: None, *,
+                 send_ignored_sample=None, clock=time.time):
         self.config, self.symbols, self.admission = config, symbols, admission
         self.notify, self.clock = notify, clock
+        self.send_ignored_sample = send_ignored_sample
         self._seen, self._dispatched = {}, {}
         self._lock = threading.Lock()
         self._idle = threading.Condition()
@@ -66,10 +68,7 @@ class MessagePipeline:
                 if self.config.verbose_alerts:
                     self.notify("Ignored message: no complete trading signal")
                 if self.config.dump_ignored:
-                    with Path("ignored_samples.log").open("a", encoding="utf-8") as output:
-                        output.write(f"\n---\n{text}\n")
-                    if self.config.dump_ignored_to_me:
-                        self.notify(f"Ignored sample: {text[:3000]}")
+                    self._record_ignored(text)
                 return False
             try:
                 if signal.symbol not in self.symbols():
@@ -86,6 +85,20 @@ class MessagePipeline:
             self._dispatched[identity] = now
             return True
 
+    def _record_ignored(self, text):
+        try:
+            with Path("ignored_samples.log").open("a", encoding="utf-8") as output:
+                output.write(f"\n---\n{text}\n")
+        except Exception:
+            log.warning("Could not write ignored message sample")
+            return
+        if (self.config.dump_ignored_to_me and self.config.alert_enabled
+                and self.send_ignored_sample is not None):
+            try:
+                self.send_ignored_sample(text[:3000])
+            except Exception:
+                log.warning("Could not schedule private ignored message notification")
+
 
 class TelegramNotifier:
     def __init__(self, client, loop, config):
@@ -100,10 +113,22 @@ class TelegramNotifier:
         except Exception:
             log.warning("Telegram notification unavailable; see local event log")
 
+    async def _send_ignored_sample(self, sample):
+        try:
+            await self.client.send_message("me", f"Ignored sample: {sample}",
+                                           parse_mode=None, link_preview=False)
+        except Exception:
+            log.warning("Private ignored message notification unavailable")
+
     def __call__(self, message):
-        if not self.config.alert_enabled:
-            return
-        coroutine = self._send(message)
+        if self.config.alert_enabled:
+            self._schedule(self._send(message))
+
+    def send_ignored_sample(self, sample):
+        if self.config.dump_ignored and self.config.dump_ignored_to_me and self.config.alert_enabled:
+            self._schedule(self._send_ignored_sample(sample))
+
+    def _schedule(self, coroutine):
         try:
             asyncio.run_coroutine_threadsafe(coroutine, self.loop)
         except Exception:

@@ -8,7 +8,7 @@ import sys
 from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 import pytest
-from unittest.mock import Mock, AsyncMock, call
+from unittest.mock import Mock, AsyncMock, call, mock_open
 
 from binance_bot.admission import TradingAdmission, TradingWorkers
 from binance_bot.config import Config
@@ -105,6 +105,29 @@ async def deliver(telegram, message_id=1, text="long BTCUSDT entry CMP"):
     handle = telegram.add_event_handler.call_args_list[0].args[0]
     await handle(SimpleNamespace(chat_id=-123, id=message_id, raw_text=text,
                                  message=SimpleNamespace(date=datetime.now(timezone.utc))))
+
+
+def test_runtime_wires_private_ignored_samples(runtime_clients, monkeypatch, caplog):
+    telegram = runtime_clients.telegram
+    monkeypatch.setattr(Path, "open", mock_open())
+    sample = "synthetic private sample"
+
+    async def scenario():
+        sent = asyncio.Event()
+
+        async def running():
+            await deliver(telegram, text=sample)
+            await asyncio.wait_for(sent.wait(), 5)
+
+        telegram.send_message = AsyncMock(side_effect=lambda *args, **kwargs: sent.set())
+        telegram.run_until_disconnected.side_effect = running
+        await run(Config(telegram_channel_id=-123, alert_enabled=True, alert_target="@alternate",
+                         dump_ignored=True, dump_ignored_to_me=True))
+
+    asyncio.run(scenario())
+    telegram.send_message.assert_awaited_once_with(
+        "me", f"Ignored sample: {sample}", parse_mode=None, link_preview=False)
+    assert sample not in caplog.text
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
