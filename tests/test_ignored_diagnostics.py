@@ -58,7 +58,8 @@ def pipeline(config, client):
 @pytest.mark.parametrize("dump", [False, True])
 @pytest.mark.parametrize("forward", [False, True])
 @pytest.mark.parametrize("alerts", [False, True])
-def test_diagnostic_flags(output, drain_notifications, dump, forward, alerts):
+@pytest.mark.parametrize("text", [RAW, f"Long BTCUSDT Entry 1e3\n{RAW}"])
+def test_diagnostic_flags(output, drain_notifications, dump, forward, alerts, text):
     config = Config(telegram_channel_id=-123, dump_ignored=dump, dump_ignored_to_me=forward,
                     alert_enabled=alerts, alert_target="@alternate", verbose_alerts=True)
     client = Mock(send_message=AsyncMock())
@@ -66,19 +67,19 @@ def test_diagnostic_flags(output, drain_notifications, dump, forward, alerts):
     async def scenario():
         processor = pipeline(config, client)
         for _ in range(2):
-            assert not await asyncio.to_thread(processor.process, -123, 1, RAW, 90)
+            assert not await asyncio.to_thread(processor.process, -123, 1, text, 90)
         processor.admission.submit.assert_not_called()
         await drain_notifications()
 
     asyncio.run(scenario())
     if dump:
         output.assert_called_once_with("a", encoding="utf-8")
-        output().write.assert_called_once_with(f"\n---\n{RAW}\n")
+        output().write.assert_called_once_with(f"\n---\n{text}\n")
     else:
         output.assert_not_called()
     expected = [call("@alternate", VERBOSE)] if alerts else []
     if dump and forward and alerts:
-        expected.append(call("me", f"Ignored sample: {RAW}", parse_mode=None, link_preview=False))
+        expected.append(call("me", f"Ignored sample: {text}", parse_mode=None, link_preview=False))
     assert client.send_message.await_args_list == expected
 
 

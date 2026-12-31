@@ -16,7 +16,7 @@ Telegram new/edited message
 
 - `binance_bot/config.py`: one validated configuration object; no client construction.
 - `models.py`: typed signals, sides, entry modes, positions, active orders.
-- `signal_parser.py`: extracted tolerant signal grammar with no integration imports.
+- `signal_parser.py`: validates one complete setup without importing integrations.
 - `exchange.py`: python-binance transport, retries, filters, positions, orders and websocket lifecycle.
 - `trading.py`: entry decisions, fill reconciliation, protection verification and cleanup.
 - `telegram.py`: one pipeline for new/edited messages; thread-safe notification dispatch.
@@ -133,11 +133,22 @@ Coin: #BNBUSDT Long Entry 1140–1165 SL 1110 TP 1180
 Long Set-Up people/usdt Entry 0.01
 ```
 
-The parser retains LONG/SHORT, setup spelling variants, slash/hyphen/space symbol separators, USD-to-USDT normalization, reversed ranges, single prices, `Entry: CMP`, optional TP/SL and order-independent fallback. A side, symbol and entry are required; the old abbreviated heading without entry is not a complete signal.
+Each message must contain exactly one direction, symbol and entry. Symbols and keywords use ASCII letters with case-insensitive matching. Fields may appear in any order, on one line or several. Separate fields with whitespace (including Unicode whitespace), `|` or `;`. Use whitespace or a colon between a price label and its value.
+
+- **Direction** accepts `Long` or `Short`, optionally preceded by `Enter`. Setup spellings include `Setup`, `Set Up`, `Set-Up` and `Setp`.
+- **Symbol** accepts an optional `Coin:` label and `#` prefix. The base contains at least two ASCII letters or digits. Join the base and quote directly or separate them with `/`, a hyphen or whitespace. Both `USD` and `USDT` normalize to `USDT`. Digit-leading names such as `1INCHUSDT` and `1000PEPEUSDT` need no special marker.
+- **Digits-only bases** require an explicit symbol marker in every field order. Use `Coin: 123 USD`, `#123USDT`, `123/USD` or `123-USDT`. Bare forms such as `123USD` and `123 USDT` could be extra prices and are rejected before lookup. In `TP 110 123-USDT`, the target is `110` and the symbol is `123USDT`.
+- **Entry** accepts `Entry`, `Entry Zone`, `Entry Range`, `Entries`, `Buy Between` or `Buy Range` followed by `CMP`, one price or two prices separated by `-`, `–` or `—`. Spaces around the dash are optional. Reversed endpoints are sorted. The alias `CMP` followed by a numeric value still specifies that price or range.
+- **Prices** must be positive decimals with digits on both sides of any decimal point. Each price, including each range endpoint and target, may carry one attached `$` as a prefix or suffix. Both `$100,000.25` and `100,000.25$` are valid. Double markers such as `$100$`, signs, exponents, other suffixes and partial numbers are rejected.
+- **Optional metadata** may appear in either order. Use `SL`, `Stop`, `Stop At`, `Stop Loss` or `Stop Loss At` for one price. Use `TP`, `Target`, `Take Profit` or their plurals for one price or a list. All targets must be valid. Only the first target and the stop are retained as metadata. Protection still uses the configured percentage and actual filled average.
+
+Separate targets with whitespace, comma and space, or a hyphen as in `110-120` or `110 - 120`. A comma directly between integer digits denotes thousands grouping, so `110,120` is one price and `110, 120` is two. Compact lists such as `1.2,1.3` remain valid. Ambiguous grouping such as `1,00`, a signed-looking second target such as `110 -120` and numbered labels such as `TP1:` or `TP 1:` are rejected.
+
+The parser rejects the whole message for an incomplete or repeated field, extra text outside the grammar, mixed setups (even for the same symbol), or standalone `cancel`, `canceled` or `cancelled`. It no longer extracts a price from `reentry 100`, `Entry-100`, `Entry - 100`, `Entry 100-`, `Entry 100 110` or `Entry 100-110-120`. A malformed TP or SL also invalidates the setup. Rejection occurs before symbol lookup or trading admission and follows the existing ignored-message diagnostic settings.
 
 CMP enters at market immediately; ranges wait for the mark to fall inside inclusive bounds. Single-price messages retain the actual old runtime behavior: an exact-price range. The old ±0.3% branch was unreachable for parser-produced signals and has been removed, rather than silently changing entry rules.
 
-The pipeline suppresses duplicates and edits for one hour after accepting a message for dispatch, even if the task later fails or is canceled. An edit can complete an incomplete signal within five minutes of original creation. New and edited messages receive identical symbol checks. The cache is in memory and resets on restart.
+The pipeline suppresses duplicates and edits for one hour after accepting a message for dispatch, even if the task later fails or is canceled. A distinct edit can correct a rejected signal within five minutes of original creation. New and edited messages receive identical symbol checks. The cache is in memory and resets on restart.
 
 ## Tests
 

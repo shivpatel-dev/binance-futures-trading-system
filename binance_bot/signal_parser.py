@@ -1,99 +1,114 @@
-"""Pure extraction of the original tolerant signal grammar."""
+"""Parse one complete trading setup, with fields in any order."""
 import re
 from decimal import Decimal
-from .models import TradeSignal, Side, EntryMode
 
-# Numbers
-NUM = r"\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\$?"
-RANGE = rf"(?:{NUM}\s*[-–—]\s*{NUM})|(?:{NUM})|(?:CMP\b)"
+from .models import EntryMode, Side, TradeSignal
 
-# Symbol pattern: base + (USDT or USD), with flexible separators and optional leading 'Coin:'
-# Examples: "#PEOPLEUSDT", "PEOPLE/USDT", "people-usdt", "people usd"
-SYM = r"\#?(?P<base>[A-Z0-9]{2,})\s*(?:[\/\-\s]?\s*(?:USDT|USD))\b"
 
-# Entry synonyms are already broad; keep them
-ENTRY_WORDS = r"(?:entry(?:\s*zone)?|entries|entry\s*range|buy\s*between|buy\s*range|cmp)"
-TP_WORDS    = r"(?:tp|targets?|take\s*profit(?:s)?|tps?)"
-SL_WORDS    = r"(?:sl|stop\s*loss|stoploss|stop\s*loss\s*at|stop\s*at|stop)"
+_DECIMAL = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+_PRICE = rf"(?:[$]{_DECIMAL}|{_DECIMAL}[$]?)"
+_VALUE_SEP = r"(?:\s*:\s*|\s+)"
+_DASH = r"[-–—]"
+# Keep Unicode whitespace and range dashes, but exclude non-ASCII letters
+# before case-insensitive matching can fold them into a symbol or keyword.
+_UNSUPPORTED_CHAR = re.compile(r"[^\x00-\x7f\s–—]")
+_CANCEL = re.compile(r"\bcancel(?:led|ed)?\b", re.I)
+_FIELD_SEP = re.compile(r"[\s|;]+")
+_SIDE_SEP = re.compile(r"\s*:\s*|[\s|;]+")
+_QUOTE = r"\s*(?:[/-]\s*)?USDT?(?=$|[\s|;])"
+# A following quote belongs to the preceding base unless it starts a
+# complete symbol of its own, as in "Setup USD USDT" or "TP 110 120 USD USDT".
+_FINAL_QUOTE = rf"{_QUOTE}(?!{_QUOTE})"
+_BARE_NUMERIC_SYMBOL = re.compile(r"[0-9]+\s*USDT?", re.I)
 
-# Side tokens: allow "Long Setup", "Long Set-Up", "Long Setp", and plain LONG/SHORT
-SIDE_WORDS  = r"(?:\b(long|short)\b|(?:enter\s+(?:long|short))|(?:long|short)\s*set[\-\s]?up|(?:long|short)\s*setup|(?:long|short)\s*set-?p)"
+# Match only at the current field boundary. Capture the value under its
+# canonical name so aliases cannot bypass duplicate detection.
+_FIELD = re.compile(
+    rf"""
+    (?:enter\s+)?(?P<side>long|short)
+      # Only a separate SETUP or SETP token can start the next symbol.
+      (?:(?!\s+set(?:up|p){_FINAL_QUOTE})\s*set(?:[-\s]?up|-?p))?\b
+    | (?:coin(?:\s*[:-]\s*|\s+))?\#?(?P<base>[A-Z0-9]{{2,}}){_QUOTE}
+    | (?:entry(?:\s*(?:zone|range))?|entries|buy\s*(?:between|range)
+         |cmp(?={_VALUE_SEP}\$?[0-9]))
+      {_VALUE_SEP}(?P<entry>CMP|{_PRICE}(?:\s*{_DASH}\s*{_PRICE})?)
+    | (?:tps?|targets?|take\s*profits?){_VALUE_SEP}(?P<tp>{_PRICE})
+    | (?:sl|stop(?:\s*loss)?(?:\s*at)?){_VALUE_SEP}(?P<sl>{_PRICE})
+    """, re.I | re.X,
+)
 
-SIG_RE_A = re.compile(
-    rf"""(?P<side>{SIDE_WORDS}).*?(?P<symbol>{SYM}).*?(?:{ENTRY_WORDS})\s*[:\-]?\s*(?P<entry>{RANGE})
-        (?:.*?(?:{TP_WORDS})\s*[:\-]?\s*(?P<tp_list>{NUM}(?:\s*[,\-\s]\s*{NUM})*))?
-        (?:.*?(?:{SL_WORDS})\s*[:\-]?\s*(?P<sl>{NUM}))?
-    """, re.I|re.S|re.X)
-
-SIG_RE_B = re.compile(
-    rf"""(?P<symbol>{SYM}).*?(?P<side>{SIDE_WORDS}).*?(?:{ENTRY_WORDS})\s*[:\-]?\s*(?P<entry>{RANGE})
-        (?:.*?(?:{TP_WORDS})\s*[:\-]?\s*(?P<tp_list>{NUM}(?:\s*[,\-\s]\s*{NUM})*))?
-        (?:.*?(?:{SL_WORDS})\s*[:\-]?\s*(?P<sl>{NUM}))?
-    """, re.I|re.S|re.X)
-
-# Orderless fallback chunks (for robustness)
-ANY_ORDER = re.compile(
-    rf"""(?P<symbol>{SYM})|(?P<side>{SIDE_WORDS})|
-        (?P<entry_label>{ENTRY_WORDS})\s*[:\-]?\s*(?P<entry>{RANGE})|
-        (?P<tp_label>{TP_WORDS})\s*[:\-]?\s*(?P<tp_list>{NUM}(?:\s*[,\-\s]\s*{NUM})*)|
-        (?P<sl_label>{SL_WORDS})\s*[:\-]?\s*(?P<sl>{NUM})
-    """, re.I|re.S|re.X)
-
-# Leading "Coin:" fallback (optional)
-COIN_LINE_RE = re.compile(r"coin\s*[:\-]?\s*#?([A-Z0-9]{2,})\s*(?:[\/\-\s]?(?:USDT|USD))\b", re.I)
+# Leave a complete symbol such as 123-USDT for the field parser. Otherwise
+# the list would consume 123 as a target and treat "-" as a list separator.
+_NEXT_TARGET = re.compile(
+    rf"(\s*,\s*|-\s*|\s+-\s+|\s+)({_PRICE})(?!{_FINAL_QUOTE})(?=$|[\s,|;-])", re.I,
+)
 
 
 def _number(raw: str) -> Decimal:
-    return Decimal(raw.replace(",", "").replace("$", "").strip())
+    return Decimal(raw.replace(",", "").strip("$"))
 
 
-def _first_target(raw: str | None) -> Decimal | None:
-    if not raw:
-        return None
-    # Use the original number grammar, including thousands separators.
-    match = re.search(NUM, raw)
-    return _number(match.group()) if match else None
-
-
-def _signal(side, base, entry, targets, stop) -> TradeSignal | None:
-    if not side or not base or not entry:
-        return None
-    normalized_side = Side.SHORT if "short" in side.lower() else Side.LONG
-    value = entry.strip().upper().replace("–", "-").replace("—", "-")
-    bounds = None
-    if value == "CMP":
-        mode = EntryMode.CMP
-    elif "-" in value:
-        first, second = value.split("-", 1)
-        bounds = tuple(sorted((_number(first), _number(second))))
-        mode = EntryMode.RANGE
-    else:
-        price = _number(value)
-        bounds = (price, price)
-        mode = EntryMode.SINGLE
-    if bounds and any(not price.is_finite() or price <= 0 for price in bounds):
-        return None
-    return TradeSignal(base.upper() + "USDT", normalized_side, mode, bounds,
-                       _first_target(targets), _number(stop) if stop else None)
+def _targets_end(text: str, pos: int, previous: str) -> int | None:
+    while match := _NEXT_TARGET.match(text, pos):
+        separator, target = match.groups()
+        # A tight comma between integer digits belongs to thousands grouping.
+        # Never salvage a malformed group by treating it as another target.
+        if (separator == "," and "." not in previous
+                and not previous.endswith("$") and not target.startswith("$")):
+            return None
+        if _number(target) <= 0:
+            return None
+        previous, pos = target, match.end()
+    return pos
 
 
 def parse_signal(text: str) -> TradeSignal | None:
-    """Preserve ordered matching precedence, then the original orderless fallback."""
-    text = text or ""
-    match = SIG_RE_A.search(text) or SIG_RE_B.search(text)
-    if match:
-        return _signal(match.group("side"), match.group("base"), match.group("entry"),
-                       match.group("tp_list"), match.group("sl"))
+    """Reject the entire message on an invalid, repeated or unconsumed field."""
+    if not text or _UNSUPPORTED_CHAR.search(text) or _CANCEL.search(text):
+        return None
 
-    side = base = entry = targets = stop = None
-    for match in ANY_ORDER.finditer(text):
-        side = side or match.group("side")
-        base = base or match.group("base")
-        entry = entry or match.group("entry")
-        targets = targets or match.group("tp_list")
-        stop = stop or match.group("sl")
-    if not base:
-        coin = COIN_LINE_RE.search(text)
-        if coin:
-            base = coin.group(1)
-    return _signal(side, base, entry, targets, stop)
+    text = text.strip()
+    fields = {}
+    pos = 0
+    while pos < len(text):
+        match = _FIELD.match(text, pos)
+        if not match or match.lastgroup in fields:
+            return None
+        name = match.lastgroup
+        # A digits-only base needs Coin, #, / or - to distinguish it from
+        # another price with a currency suffix, regardless of field order.
+        if name == "base" and _BARE_NUMERIC_SYMBOL.fullmatch(match[0]):
+            return None
+        fields[name] = match[name]
+        pos = match.end()
+        if name == "tp":
+            pos = _targets_end(text, pos, match[name])
+            if pos is None:
+                return None
+        if pos == len(text):
+            break
+        separator = (_SIDE_SEP if name == "side" else _FIELD_SEP).match(text, pos)
+        if not separator or separator.end() == len(text):
+            return None
+        pos = separator.end()
+
+    if not {"side", "base", "entry"} <= fields.keys():
+        return None
+
+    entry = fields["entry"]
+    bounds = None
+    if entry.upper() == "CMP":
+        mode = EntryMode.CMP
+    else:
+        prices = [_number(part.strip()) for part in re.split(_DASH, entry)]
+        if min(prices) <= 0:
+            return None
+        mode = EntryMode.SINGLE if len(prices) == 1 else EntryMode.RANGE
+        bounds = (min(prices), max(prices))
+
+    tp = _number(fields["tp"]) if "tp" in fields else None
+    sl = _number(fields["sl"]) if "sl" in fields else None
+    if (tp is not None and tp <= 0) or (sl is not None and sl <= 0):
+        return None
+    return TradeSignal(fields["base"].upper() + "USDT", Side(fields["side"].upper()),
+                       mode, bounds, tp, sl)
