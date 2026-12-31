@@ -15,6 +15,7 @@ def test_mapping_defaults_and_secret_repr():
     assert config.default_leverage == 3
     assert config.probe_symbols == "BTCUSDT"
     assert config.dry_run and config.binance_testnet
+    assert not config.dump_ignored and not config.dump_ignored_to_me and not config.alert_enabled
     assert "fake-key" not in repr(config) and "fake-hash" not in repr(config)
 
 
@@ -40,4 +41,6 @@ def test_required(key):
 def test_example_maps_exactly_to_consumed_settings():
     example = dotenv_values(Path(__file__).parents[1] / ".env.example")
     assert set(example) == {field.name.upper() for field in fields(Config)}
-    assert Config.from_env(example).dry_run
+    config = Config.from_env(example)
+    assert config.dry_run
+    assert not config.dump_ignored and not config.dump_ignored_to_me and not config.alert_enabled
