@@ -243,7 +243,8 @@ def test_shutdown_cancels_queued_workers_before_disconnect(monkeypatch, shutdown
     from binance_bot import app
 
     clients, _ = shutdown_runtime
-    clients.rest.futures_exchange_info.return_value["symbols"].append({"symbol": "ETHUSDT"})
+    symbols = clients.rest.futures_exchange_info.return_value["symbols"]
+    symbols.append(dict(symbols[0], symbol="ETHUSDT"))
     started, release = Event(), Event()
     futures = []
     executed = Mock()
@@ -443,18 +444,18 @@ def test_cancellation_during_shutdown_drains_message_processing(monkeypatch, shu
 
     clients, _ = shutdown_runtime
     started, release, lookup_done = Event(), Event(), Event()
-    symbols = BinanceExchange.symbols
+    entry_eligible = BinanceExchange.entry_eligible
     wait_for_idle = MessagePipeline.wait_for_idle
 
-    def lookup(exchange):
+    def lookup(exchange, signal):
         started.set()
         assert release.wait(5)
         clients.rest.close_connection.assert_not_called()
-        result = symbols(exchange)
+        result = entry_eligible(exchange, signal)
         lookup_done.set()
         return result
 
-    monkeypatch.setattr(BinanceExchange, "symbols", lookup)
+    monkeypatch.setattr(BinanceExchange, "entry_eligible", lookup)
 
     async def scenario():
         disconnecting, draining = asyncio.Event(), asyncio.Event()

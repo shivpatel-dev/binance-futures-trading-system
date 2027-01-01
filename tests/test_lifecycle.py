@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from unittest.mock import Mock, AsyncMock, call, mock_open
 
-from binance_bot.admission import TradingAdmission, TradingWorkers
+from binance_bot.admission import Admission, TradingAdmission, TradingWorkers
 from binance_bot.config import Config
 from binance_bot.app import run
 from binance_bot.exchange import ExchangeError
@@ -62,7 +62,7 @@ def test_offline_dry_run_message_to_trade_flow():
     try:
         workers.start()
         admission = TradingAdmission(workers, service.execute, alerts.append, initially_ready=True)
-        pipeline = MessagePipeline(config, exchange.symbols, admission, clock=lambda: 100)
+        pipeline = MessagePipeline(config, exchange.entry_eligible, admission, clock=lambda: 100)
         assert pipeline.process(-123, 1, "Long Setup BTCUSDT Entry CMP", 100)
     finally:
         workers.shutdown()
@@ -83,9 +83,13 @@ def make_runtime_clients(monkeypatch):
 
     client = Mock()
     client.futures_get_position_mode.return_value = {"dualSidePosition": False}
-    client.futures_exchange_info.return_value = {"symbols": [{"symbol": "BTCUSDT", "filters": [
-        {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
-        {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"}]}]}
+    client.futures_exchange_info.return_value = {"symbols": [{
+        "symbol": "BTCUSDT", "status": "TRADING", "orderTypes": ["LIMIT", "MARKET", "STOP_MARKET"],
+        "filters": [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+            {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+        ],
+    }]}
     client.futures_mark_price.return_value = {"symbol": "BTCUSDT", "markPrice": "100"}
     telegram = Mock(start=AsyncMock(), get_entity=AsyncMock(), run_until_disconnected=AsyncMock(),
                     disconnect=AsyncMock())
@@ -128,6 +132,25 @@ def test_runtime_wires_private_ignored_samples(runtime_clients, monkeypatch, cap
     telegram.send_message.assert_awaited_once_with(
         "me", f"Ignored sample: {sample}", parse_mode=None, link_preview=False)
     assert sample not in caplog.text
+
+
+def test_runtime_blocks_restricted_direction_before_dispatch_even_after_probe(monkeypatch, runtime_clients):
+    clients = runtime_clients
+    row = clients.rest.futures_exchange_info.return_value["symbols"][0]
+    row["filters"].append(dict(filterType="POSITION_RISK_CONTROL", positionControlSide="LONG"))
+    submit = Mock(return_value=Admission.ACCEPTED)
+    monkeypatch.setattr(TradingAdmission, "submit", submit)
+
+    async def running():
+        await deliver(clients.telegram)
+        submit.assert_not_called()
+        await deliver(clients.telegram, message_id=2, text="short BTCUSDT entry CMP")
+
+    clients.telegram.run_until_disconnected.side_effect = running
+    asyncio.run(run(Config(telegram_channel_id=-123, probe_symbols="BTCUSDT")))
+    submit.assert_called_once_with(parse_signal("short BTCUSDT entry CMP"))
+    clients.rest.futures_exchange_info.assert_called_once_with()
+    clients.rest.futures_mark_price.assert_called_once_with(symbol="BTCUSDT")
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

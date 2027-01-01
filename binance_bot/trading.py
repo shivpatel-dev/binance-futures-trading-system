@@ -98,6 +98,14 @@ class TradingService:
         if owned:
             self.alert(f"[{signal.symbol}] Symbol already reserved; entry skipped")
             return None
+        try:
+            eligible = self.exchange.entry_eligible(signal)
+        except ExchangeError:
+            self.alert(f"[{signal.symbol}] Entry eligibility unknown; entry skipped")
+            return None
+        if not eligible:
+            self.alert(f"[{signal.symbol}] Ineligible for new entry; entry skipped")
+            return None
         filters = self.exchange.filters(signal.symbol)
         entry_deadline = None
         if signal.mode != EntryMode.CMP:

@@ -24,10 +24,14 @@ def adapter(dry_run=False, dual=False):
     client.futures_position_information.return_value = [dict(symbol="BTCUSDT", positionSide="BOTH", positionAmt="0")]
     client.futures_get_open_orders.return_value = []
     client.futures_get_open_algo_orders.return_value = []
-    client.futures_exchange_info.return_value = {"symbols": [{"symbol": "BTCUSDT", "filters": [
-        {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
-        {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
-        {"filterType": "MIN_NOTIONAL", "notional": "5"}]}]}
+    client.futures_exchange_info.return_value = {"symbols": [{
+        "symbol": "BTCUSDT", "status": "TRADING", "orderTypes": ["LIMIT", "MARKET", "STOP_MARKET"],
+        "filters": [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+            {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+            {"filterType": "MIN_NOTIONAL", "notional": "5"},
+        ],
+    }]}
     return BinanceExchange(client, replace(Config(), dry_run=dry_run)), client
 
 

@@ -50,7 +50,7 @@ def test_delayed_handoff_starts_full_retention_and_entry_timeout_does_not_reset_
             return job
 
         admission = TradingAdmission(workers, service.execute, alerts.append, initially_ready=True)
-        pipeline = MessagePipeline(config, exchange.symbols, admission, clock=lambda: 1000, monotonic=lambda: now)
+        pipeline = MessagePipeline(config, exchange.entry_eligible, admission, clock=lambda: 1000, monotonic=lambda: now)
         args = (-123, 1, "long BTCUSDT entry 80-90", 900)
         try:
             with patch.object(workers, "handoff", delayed_handoff):
@@ -90,7 +90,7 @@ def test_same_symbol_burst_does_not_starve_unrelated_range_wait(caplog):
     service = TradingService(config, exchange, notify, wait=wait, clock=lambda: 0)
     with running_workers() as workers:
         admission = TradingAdmission(workers, service.execute, alerts.append, initially_ready=True)
-        pipeline = MessagePipeline(config, lambda: {"BTCUSDT", "ETHUSDT"}, admission, clock=lambda: 1000)
+        pipeline = MessagePipeline(config, exchange.entry_eligible, admission, clock=lambda: 1000)
         try:
             assert pipeline.process(-123, 1, "long BTCUSDT entry 80-90", 900)
             assert btc_waiting.wait(5)
@@ -146,7 +146,7 @@ def test_capacity_and_revision_eligibility_after_completion(caplog, finish):
     workers.handoff.side_effect = futures
     admission = TradingAdmission(workers, pytest.fail, notify, initially_ready=True)
     symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT"]
-    pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda: symbols, admission,
+    pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda signal: signal.symbol in symbols, admission,
                                clock=lambda: 1000, monotonic=lambda: now)
     for i, symbol in enumerate(symbols[:4]):
         assert pipeline.process(-123, i, f"long {symbol} entry CMP", 900)
@@ -197,7 +197,7 @@ def test_failed_submit_cannot_execute_or_consume_identity_even_if_already_enqueu
     with running_workers() as workers:
         handoff = workers.handoff
         admission = TradingAdmission(workers, execute, pytest.fail, initially_ready=True)
-        pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda: {"BTCUSDT"}, admission,
+        pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda signal: signal.symbol == "BTCUSDT", admission,
                                    clock=lambda: 1000)
         args = (-123, 1, "long BTCUSDT entry CMP", 900)
         orphan = None
@@ -240,7 +240,8 @@ def test_transient_submission_failures_leave_all_slots_reusable(occupied, attemp
     with running_workers() as workers:
         admission = TradingAdmission(workers, execute, pytest.fail, initially_ready=True)
         symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"]
-        pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda: symbols, admission, clock=lambda: 1000)
+        pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda signal: signal.symbol in symbols,
+                                   admission, clock=lambda: 1000)
         args = (-123, 1, "long ETHUSDT entry CMP", 900)
         notify = workers._work.notify
 
@@ -333,7 +334,8 @@ def test_shutdown_wins_during_submit_before_callback_registration(outcome, caplo
 
     workers.handoff.side_effect = submit
     admission = TradingAdmission(workers, execute, pytest.fail, initially_ready=True)
-    pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda: {"BTCUSDT"}, admission, clock=lambda: 1000)
+    pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda signal: signal.symbol == "BTCUSDT",
+                               admission, clock=lambda: 1000)
     with ThreadPoolExecutor(max_workers=1) as callers:
         delivery = callers.submit(pipeline.process, -123, 1, "long BTCUSDT entry CMP", 900)
         try:

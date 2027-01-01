@@ -15,9 +15,9 @@ RETENTION_SECONDS = 3600
 
 
 class MessagePipeline:
-    def __init__(self, config, symbols, admission, notify=lambda message: None, *,
+    def __init__(self, config, entry_eligible, admission, notify=lambda message: None, *,
                  send_ignored_sample=None, clock=time.time, monotonic=time.monotonic):
-        self.config, self.symbols, self.admission = config, symbols, admission
+        self.config, self.entry_eligible, self.admission = config, entry_eligible, admission
         self.notify, self.clock, self.monotonic = notify, clock, monotonic
         self.send_ignored_sample = send_ignored_sample
         self._seen, self._dispatched = {}, {}
@@ -90,8 +90,8 @@ class MessagePipeline:
                     self._record_ignored(text)
                 return False
             try:
-                if signal.symbol not in self.symbols():
-                    self.notify(f"[{signal.symbol}] Unavailable in configured environment")
+                if not self.entry_eligible(signal):
+                    self.notify(f"[{signal.symbol}] Unavailable for {signal.side.value} entry")
                     return False
                 if not self._is_fresh(created_at):
                     self._seen.pop(key, None)

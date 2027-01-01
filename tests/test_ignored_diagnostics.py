@@ -52,7 +52,7 @@ def pipeline(config, client):
     notifier = TelegramNotifier(client, asyncio.get_running_loop(), config)
     admission = Mock(ready=True)
     admission.submit.return_value = Admission.ACCEPTED
-    return MessagePipeline(config, lambda: {"BTCUSDT"}, admission, notifier,
+    return MessagePipeline(config, lambda signal: signal.symbol == "BTCUSDT", admission, notifier,
                            send_ignored_sample=notifier.send_ignored_sample, clock=lambda: 100)
 
 
