@@ -1,5 +1,6 @@
 """One message pipeline and thread-safe Telegram notifications."""
 import asyncio
+from hashlib import sha256
 import logging
 from pathlib import Path
 import threading
@@ -64,14 +65,21 @@ class MessagePipeline:
             log.info("Ignored message with invalid or out-of-window creation time")
             return False
         identity = (chat_id, message_id)
-        key = (*identity, revision if edited else 0)
         with self._lock:
             if not self._is_fresh(created_at):
                 return False
             now = self.monotonic()
             self._seen = {k: v for k, v in self._seen.items() if now - v < RETENTION_SECONDS}
             self._dispatched = {k: v for k, v in self._dispatched.items() if now - v < RETENTION_SECONDS}
-            if key in self._seen or identity in self._dispatched:
+            if identity in self._dispatched:
+                return False
+            # Edits can share a timestamp, including the zero fallback.
+            if edited:
+                fingerprint = sha256(text.encode("utf-8", errors="surrogatepass")).digest()
+                key = (*identity, revision, fingerprint)
+            else:
+                key = (*identity, 0)
+            if key in self._seen:
                 return False
             self._seen[key] = now
             signal = parse_signal(text)
@@ -162,7 +170,7 @@ def register_handlers(client, pipeline, channel):
             created = getattr(event.message, "date", None)
             if created is None:
                 return
-            edit_date = event.message.edit_date if edited else None
+            edit_date = getattr(event.message, "edit_date", None) if edited else None
             await asyncio.to_thread(pipeline.process, event.chat_id, event.id, event.raw_text,
                                     created.timestamp(), edited=edited,
                                     revision=edit_date.timestamp() if edit_date else 0)

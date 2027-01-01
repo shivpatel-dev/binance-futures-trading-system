@@ -1,4 +1,5 @@
 import asyncio
+from hashlib import sha256
 import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, mock_open
@@ -118,6 +119,19 @@ def test_freshness_rejection_skips_ignored_diagnostics(output, edited, created):
     output.assert_not_called()
     notify.assert_not_called()
     forward.assert_not_called()
+
+
+def test_edit_fingerprint_stays_out_of_diagnostics(output, caplog):
+    notify = Mock()
+    config = Config(telegram_channel_id=-123, verbose_alerts=True)
+    processor = MessagePipeline(config, Mock(), Mock(ready=True), notify, clock=lambda: 1000)
+    for _ in range(2):
+        assert not processor.process(-123, 1, RAW, 900, edited=True, revision=950)
+    digest = sha256(RAW.encode()).digest()
+    assert set(processor._seen) == {(-123, 1, 950, digest)}
+    notify.assert_called_once_with(VERBOSE)
+    output.assert_not_called()
+    assert digest.hex() not in caplog.text and repr(digest) not in caplog.text
 
 
 def test_missing_private_callback_never_uses_generic_callback(output):

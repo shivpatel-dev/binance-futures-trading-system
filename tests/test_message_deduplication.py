@@ -2,12 +2,14 @@ import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
+from hashlib import sha256
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 import pytest
 from binance_bot.admission import Admission, TradingAdmission
 from binance_bot.config import Config
+from binance_bot.signal_parser import parse_signal
 from binance_bot.telegram import MessagePipeline, register_handlers
 
 
@@ -39,6 +41,34 @@ def test_edit_can_complete_previously_incomplete_signal():
     assert len(dispatched) == 1
 
 
+@pytest.mark.parametrize("revision", [950, 0])
+def test_changed_edits_can_correct_seen_content_without_forgetting_it(revision):
+    processor, dispatched = pipeline()
+    processor.symbols = Mock(return_value={"BTCUSDT"})
+
+    def edit(text, timestamp=revision):
+        return processor.process(-123, 1, text, 900, edited=True, revision=timestamp)
+
+    valid = "long BTCUSDT entry CMP"
+    unavailable = "long XYZUSDT entry CMP"
+    assert not processor.process(-123, 1, "incomplete", 900)
+    assert not processor.process(-123, 1, valid, 900)
+    with patch("binance_bot.telegram.parse_signal", wraps=parse_signal) as parse:
+        assert not edit("long BTCUSDT")
+        assert not edit(unavailable)
+        assert not edit("long BTCUSDT")
+        assert not edit(unavailable)
+        assert parse.call_count == 2
+        processor.symbols.assert_called_once_with()
+        assert not edit(unavailable, 951)
+        assert processor.symbols.call_count == 2
+        assert edit(valid)
+        assert not edit("short BTCUSDT entry CMP")
+        assert not edit(valid, 952)
+        assert parse.call_count == 4
+    assert len(dispatched) == 1
+
+
 @pytest.mark.parametrize("text", [
     "Long BTCUSDT Entry 1e3",
     "Long BTCUSDT canceled\nShort ETHUSDT Entry CMP",
@@ -64,7 +94,8 @@ def test_rejected_signal_skips_lookup_and_admission_until_valid_edit(text):
     admission.submit.assert_not_called()
 
     corrected = (-123, 1, "Long BTCUSDT Entry 1000", 900)
-    assert processor.process(*corrected, edited=True, revision=960)
+    assert processor.process(*corrected, edited=True, revision=950)
+    assert not processor.process(*corrected, edited=True, revision=950)
     assert not processor.process(*corrected, edited=True, revision=960)
     assert not processor.process(*corrected, edited=True, revision=970)
     symbols.assert_called_once_with()
@@ -99,6 +130,22 @@ def test_concurrent_original_and_revisions_share_identity_across_symbols():
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert sum(pool.map(deliver, [0, 950, 951, 951], timeout=5)) == 1
+    assert len(dispatched) == 1
+
+
+def test_concurrent_identical_and_changed_edits_after_incomplete_edit():
+    processor, dispatched = pipeline()
+    processor.symbols = lambda: {"BTCUSDT", "ETHUSDT"}
+    assert not processor.process(-123, 1, "incomplete", 900, edited=True, revision=950)
+    start = Barrier(4)
+
+    def deliver(text):
+        start.wait(5)
+        return processor.process(-123, 1, text, 900, edited=True, revision=950)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        texts = ["long BTCUSDT entry CMP", "short ETHUSDT entry CMP"] * 2
+        assert sum(pool.map(deliver, texts, timeout=5)) == 1
     assert len(dispatched) == 1
 
 
@@ -150,9 +197,60 @@ def test_telegram_handler_uses_original_date_even_for_recent_edit(edited, caplog
 
     asyncio.run(deliver())
     assert len(dispatched) == 1
-    assert set(processor._seen) == {(-123, 1, 1000 if edited else 0)}
+    digest = sha256(event.raw_text.encode()).digest()
+    assert set(processor._seen) == {(-123, 1, 1000, digest) if edited else (-123, 1, 0)}
     assert "synthetic-private-date" not in caplog.text
     assert event.raw_text not in caplog.text
+
+
+@pytest.mark.parametrize("metadata", [
+    {"edit_date": datetime.fromtimestamp(950, timezone.utc)}, {"edit_date": None}, {},
+])
+def test_telegram_handler_corrects_edits_without_a_new_timestamp(metadata):
+    from telethon import events
+
+    processor, dispatched = pipeline()
+    processor.symbols = Mock(return_value={"BTCUSDT", "ETHUSDT"})
+    client = Mock()
+    register_handlers(client, processor, -123)
+    handle = client.add_event_handler.call_args_list[1].args[0]
+    message = SimpleNamespace(date=datetime.fromtimestamp(900, timezone.utc), **metadata)
+
+    async def deliver():
+        for text in ("long XYZUSDT", "long XYZUSDT entry CMP", "long XYZUSDT entry CMP",
+                     "long BTCUSDT entry CMP", "short ETHUSDT entry CMP"):
+            await handle(Mock(spec=events.MessageEdited.Event, chat_id=-123, id=1,
+                              raw_text=text, message=message))
+
+    with patch.object(processor.admission, "submit", wraps=processor.admission.submit) as submit:
+        asyncio.run(deliver())
+    assert processor.symbols.call_count == 2
+    submit.assert_called_once_with(parse_signal("long BTCUSDT entry CMP"))
+    assert len(dispatched) == 1
+
+
+@pytest.mark.parametrize("failure", ["lookup", "rejection", "handoff"])
+def test_failed_correction_releases_only_its_own_revision(failure):
+    processor, dispatched = pipeline()
+    assert processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
+    assert not processor.process(-123, 2, "long BTCUSDT", 900, edited=True, revision=950)
+    seen, accepted = processor._seen.copy(), processor._dispatched.copy()
+
+    def correct():
+        return processor.process(-123, 2, "long BTCUSDT entry CMP", 900, edited=True, revision=950)
+
+    if failure == "rejection":
+        with patch.object(processor.admission, "submit", return_value=Admission.FULL) as submit:
+            assert not correct()
+            submit.assert_called_once()
+    else:
+        target = (processor, "symbols") if failure == "lookup" else (processor.admission._workers, "handoff")
+        with patch.object(*target, side_effect=RuntimeError(failure)), pytest.raises(RuntimeError, match=failure):
+            correct()
+    assert processor._seen == seen and processor._dispatched == accepted
+    assert correct()
+    assert not correct()
+    assert len(dispatched) == 2
 
 
 @pytest.mark.parametrize("edited", [False, True])
@@ -161,7 +259,7 @@ def test_freshness_failure_after_lookup_releases_only_current_revision(edited, a
     wall = 1000
     processor, dispatched = pipeline(clock=lambda: wall)
     assert processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
-    assert not processor.process(-123, 2, "incomplete", 900, edited=True, revision=950)
+    assert not processor.process(-123, 2, "incomplete", 900, edited=True, revision=960)
     seen, accepted = processor._seen.copy(), processor._dispatched.copy()
 
     def lookup():
@@ -248,6 +346,33 @@ def test_unavailable_revision_expires_independently_and_allows_distinct_correcti
     now = 3600
     assert processor.process(*args)
     assert not processor.process(-123, 2, args[2], 900)
+    assert len(dispatched) == 2
+
+
+def test_same_timestamp_edits_and_acceptance_have_independent_retention():
+    now = 0
+    processor, dispatched = pipeline(monotonic=lambda: now)
+    processor.symbols = Mock(return_value=set())
+
+    def edit(text):
+        return processor.process(-123, 1, text, 900, edited=True, revision=950)
+
+    first, second = "long BTCUSDT entry CMP", "short ETHUSDT entry CMP"
+    assert not edit(first)
+    now = 10
+    assert not edit(second)
+    processor.symbols.return_value = {"BTCUSDT", "ETHUSDT"}
+    now = 3599
+    assert not edit(first)
+    now = 3600
+    assert not edit(second)
+    assert processor.symbols.call_count == 2
+    assert edit(first)
+    now = 7199
+    assert not edit(second)
+    assert not processor.process(-123, 1, second, 900)
+    now = 7200
+    assert edit(second)
     assert len(dispatched) == 2
 
 
