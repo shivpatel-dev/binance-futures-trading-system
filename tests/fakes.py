@@ -32,8 +32,8 @@ class FakeExchange:
     def filters(self, symbol):
         return Filters(D("0.01"), D("0.001"), D("0.001"), D("5"))
 
-    def symbols(self):
-        return {"BTCUSDT"}
+    def entry_eligible(self, signal):
+        return signal.symbol in {"BTCUSDT", "ETHUSDT"}
 
     def mark_price(self, symbol):
         return self.marks.pop(0) if len(self.marks) > 1 else self.marks[0]

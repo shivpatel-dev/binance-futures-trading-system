@@ -9,7 +9,7 @@ The system accepts LONG/SHORT signals, waits for the requested entry conditions,
 ```text
 Telegram new/edited message
   -> message extraction / freshness / deduplication
-  -> pure signal parser -> environment symbol validation
+  -> pure signal parser -> symbol and direction eligibility
   -> trading work admission -> trading service -> Binance exchange adapter
   -> market entry / filled-price protection / monitoring / flat cleanup
 ```
@@ -105,6 +105,23 @@ When dry run is disabled, admission also waits for the protection monitor's firs
 REST polling starts independently of the optional user-data websocket. Disabling the websocket is logged as polling-only operation. A failed websocket startup is logged and triggers cleanup while polling continues. Cleanup cancels the SDK reader and keepalive tasks, bounds graceful websocket closure, and aborts the transport if graceful closure is interrupted. Async client session cleanup runs even if socket closure is cancelled. Reported websocket errors put the runtime in degraded operation. After a recoverable interruption, the next recognized user-data update is the evidence for logging resumed delivery. User-data updates only wake the existing monitor. Quiet streams provide no delivery evidence. If the SDK stream stops, the application continues polling until shutdown.
 
 Dry run uses the same four workers for simulated execution. It skips the protection monitor and websocket, and exchange mutation guards stay in effect.
+
+## New entry eligibility
+
+The message pipeline checks the signal before requesting a trading slot. The trading service repeats the check before a price wait, dry-run report, leverage change or market entry. Both use the adapter's cached [exchange information](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information). A startup probe checks only whether a symbol is listed. The snapshot is not refreshed for each signal or during a price wait, so later exchange changes can go undetected.
+
+Opening a position requires one unambiguous symbol record with status `TRADING` and a valid `orderTypes` list containing `MARKET`. The optional [`POSITION_RISK_CONTROL` filter](https://developers.binance.com/docs/derivatives/usds-margined-futures/common-definition) applies to the signal direction in both one-way and hedge modes, even when the order uses position side `BOTH`.
+
+| `positionControlSide` | LONG entry | SHORT entry |
+| --- | --- | --- |
+| Filter absent or `NONE` | Allowed | Allowed |
+| `LONG` | Blocked | Allowed |
+| `SHORT` | Allowed | Blocked |
+| `BOTH` | Blocked | Blocked |
+
+All other entry checks still apply. A known restriction or unavailable symbol suppresses only that message revision. A failed lookup or invalid metadata, including duplicate symbol records, conflicting filters or unknown restrictions, blocks entry and leaves the revision eligible for redelivery.
+
+These checks apply only to opening exposure. A restriction supplies no evidence of a fill or a flat position and cannot release a reservation. Position and order reads, entry reconciliation, protection and cleanup continue under the existing [ownership rules](docs/ENTRY_OWNERSHIP.md).
 
 ## Trading work admission
 

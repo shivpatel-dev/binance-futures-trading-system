@@ -19,7 +19,7 @@ def pipeline(*, initially_ready=True, clock=lambda: 1000, monotonic=lambda: 0):
     completed.set_result(None)
     workers.handoff.return_value = completed
     admission = TradingAdmission(workers, pytest.fail, pytest.fail, initially_ready=initially_ready)
-    processor = MessagePipeline(replace(Config(), telegram_channel_id=-123), lambda: {"BTCUSDT"},
+    processor = MessagePipeline(replace(Config(), telegram_channel_id=-123), lambda signal: signal.symbol == "BTCUSDT",
                                 admission, clock=clock, monotonic=monotonic)
     return processor, workers.handoff.call_args_list
 
@@ -44,7 +44,7 @@ def test_edit_can_complete_previously_incomplete_signal():
 @pytest.mark.parametrize("revision", [950, 0])
 def test_changed_edits_can_correct_seen_content_without_forgetting_it(revision):
     processor, dispatched = pipeline()
-    processor.symbols = Mock(return_value={"BTCUSDT"})
+    processor.entry_eligible = Mock(side_effect=lambda signal: signal.symbol == "BTCUSDT")
 
     def edit(text, timestamp=revision):
         return processor.process(-123, 1, text, 900, edited=True, revision=timestamp)
@@ -59,9 +59,9 @@ def test_changed_edits_can_correct_seen_content_without_forgetting_it(revision):
         assert not edit("long BTCUSDT")
         assert not edit(unavailable)
         assert parse.call_count == 2
-        processor.symbols.assert_called_once_with()
+        processor.entry_eligible.assert_called_once_with(parse_signal(unavailable))
         assert not edit(unavailable, 951)
-        assert processor.symbols.call_count == 2
+        assert processor.entry_eligible.call_count == 2
         assert edit(valid)
         assert not edit("short BTCUSDT entry CMP")
         assert not edit(valid, 952)
@@ -84,13 +84,13 @@ def test_changed_edits_can_correct_seen_content_without_forgetting_it(revision):
     "Long BTCUSDT Entry CMP TP 110 $120$",
 ])
 def test_rejected_signal_skips_lookup_and_admission_until_valid_edit(text):
-    symbols = Mock(return_value={"BTCUSDT", "ETHUSDT", "110USDT", "120USDT"})
+    entry_eligible = Mock(side_effect=lambda signal: signal.symbol in {"BTCUSDT", "ETHUSDT", "110USDT", "120USDT"})
     admission = Mock(ready=True)
     admission.submit.return_value = Admission.ACCEPTED
-    processor = MessagePipeline(Config(telegram_channel_id=-123), symbols, admission, clock=lambda: 1000)
+    processor = MessagePipeline(Config(telegram_channel_id=-123), entry_eligible, admission, clock=lambda: 1000)
     assert not processor.process(-123, 1, text, 900)
     assert not processor.process(-123, 1, text, 900, edited=True, revision=950)
-    symbols.assert_not_called()
+    entry_eligible.assert_not_called()
     admission.submit.assert_not_called()
 
     corrected = (-123, 1, "Long BTCUSDT Entry 1000", 900)
@@ -98,7 +98,7 @@ def test_rejected_signal_skips_lookup_and_admission_until_valid_edit(text):
     assert not processor.process(*corrected, edited=True, revision=950)
     assert not processor.process(*corrected, edited=True, revision=960)
     assert not processor.process(*corrected, edited=True, revision=970)
-    symbols.assert_called_once_with()
+    entry_eligible.assert_called_once_with(parse_signal(corrected[2]))
     admission.submit.assert_called_once()
     assert admission.submit.call_args.args[0].bounds == (1000, 1000)
 
@@ -119,7 +119,7 @@ def test_concurrent_deliveries_dispatch_once():
 
 def test_concurrent_original_and_revisions_share_identity_across_symbols():
     processor, dispatched = pipeline()
-    processor.symbols = lambda: {"BTCUSDT", "ETHUSDT"}
+    processor.entry_eligible = lambda signal: signal.symbol in {"BTCUSDT", "ETHUSDT"}
     start = Barrier(4)
 
     def deliver(revision):
@@ -135,7 +135,7 @@ def test_concurrent_original_and_revisions_share_identity_across_symbols():
 
 def test_concurrent_identical_and_changed_edits_after_incomplete_edit():
     processor, dispatched = pipeline()
-    processor.symbols = lambda: {"BTCUSDT", "ETHUSDT"}
+    processor.entry_eligible = lambda signal: signal.symbol in {"BTCUSDT", "ETHUSDT"}
     assert not processor.process(-123, 1, "incomplete", 900, edited=True, revision=950)
     start = Barrier(4)
 
@@ -164,13 +164,13 @@ def test_inclusive_creation_time_window(edited, created):
 def test_invalid_or_expired_delivery_stops_before_lock_and_processing(edited, created):
     # Keep booleans in range so numeric comparisons alone cannot reject them.
     processor, dispatched = pipeline(clock=lambda: 100 if isinstance(created, bool) else 1000)
-    processor.symbols = Mock(return_value={"BTCUSDT"})
+    processor.entry_eligible = Mock(side_effect=lambda signal: signal.symbol == "BTCUSDT")
     processor._lock = MagicMock()
     with patch("binance_bot.telegram.parse_signal", return_value=None) as parse:
         assert not processor.process(-123, 1, "long BTCUSDT entry CMP", created, edited=edited, revision=1000)
     processor._lock.__enter__.assert_not_called()
     parse.assert_not_called()
-    processor.symbols.assert_not_called()
+    processor.entry_eligible.assert_not_called()
     assert not dispatched and not processor._seen and not processor._dispatched
 
 
@@ -210,7 +210,7 @@ def test_telegram_handler_corrects_edits_without_a_new_timestamp(metadata):
     from telethon import events
 
     processor, dispatched = pipeline()
-    processor.symbols = Mock(return_value={"BTCUSDT", "ETHUSDT"})
+    processor.entry_eligible = Mock(side_effect=lambda signal: signal.symbol in {"BTCUSDT", "ETHUSDT"})
     client = Mock()
     register_handlers(client, processor, -123)
     handle = client.add_event_handler.call_args_list[1].args[0]
@@ -224,7 +224,7 @@ def test_telegram_handler_corrects_edits_without_a_new_timestamp(metadata):
 
     with patch.object(processor.admission, "submit", wraps=processor.admission.submit) as submit:
         asyncio.run(deliver())
-    assert processor.symbols.call_count == 2
+    assert processor.entry_eligible.call_count == 2
     submit.assert_called_once_with(parse_signal("long BTCUSDT entry CMP"))
     assert len(dispatched) == 1
 
@@ -244,7 +244,7 @@ def test_failed_correction_releases_only_its_own_revision(failure):
             assert not correct()
             submit.assert_called_once()
     else:
-        target = (processor, "symbols") if failure == "lookup" else (processor.admission._workers, "handoff")
+        target = (processor, "entry_eligible") if failure == "lookup" else (processor.admission._workers, "handoff")
         with patch.object(*target, side_effect=RuntimeError(failure)), pytest.raises(RuntimeError, match=failure):
             correct()
     assert processor._seen == seen and processor._dispatched == accepted
@@ -262,19 +262,19 @@ def test_freshness_failure_after_lookup_releases_only_current_revision(edited, a
     assert not processor.process(-123, 2, "incomplete", 900, edited=True, revision=960)
     seen, accepted = processor._seen.copy(), processor._dispatched.copy()
 
-    def lookup():
+    def lookup(signal):
         nonlocal wall
         wall = after_lookup
-        return {"BTCUSDT"}
+        return signal.symbol == "BTCUSDT"
 
-    processor.symbols = lookup
+    processor.entry_eligible = lookup
     args = (-123, 2, "long BTCUSDT entry CMP", 900)
     with patch.object(processor.admission, "submit") as submit:
         assert not processor.process(*args, edited=edited, revision=960)
         submit.assert_not_called()
     assert processor._seen == seen and processor._dispatched == accepted
     wall = 1000
-    processor.symbols = lambda: {"BTCUSDT"}
+    processor.entry_eligible = lambda signal: signal.symbol == "BTCUSDT"
     assert processor.process(*args, edited=edited, revision=960)
     assert not processor.process(*args, edited=edited, revision=960)
     assert len(dispatched) == 2
@@ -284,10 +284,10 @@ def test_freshness_failure_after_lookup_releases_only_current_revision(edited, a
 def test_full_retention_from_acceptance_across_original_and_changed_edits(validation, handoff):
     wall, now = 1200, 50
 
-    def symbols():
+    def entry_eligible(signal):
         nonlocal now
         now += validation
-        return {"BTCUSDT", "ETHUSDT"}
+        return signal.symbol in {"BTCUSDT", "ETHUSDT"}
 
     def submit(signal):
         nonlocal wall, now
@@ -298,7 +298,7 @@ def test_full_retention_from_acceptance_across_original_and_changed_edits(valida
 
     admission = Mock(ready=True)
     admission.submit.side_effect = submit
-    processor = MessagePipeline(Config(telegram_channel_id=-123), symbols, admission,
+    processor = MessagePipeline(Config(telegram_channel_id=-123), entry_eligible, admission,
                                 clock=lambda: wall, monotonic=lambda: now)
     args = (-123, 1, "long BTCUSDT entry CMP", 900)
     assert processor.process(*args)
@@ -332,15 +332,15 @@ def test_wall_clock_changes_do_not_move_dispatch_expiry(jump, elapsed):
 def test_unavailable_revision_expires_independently_and_allows_distinct_corrections():
     wall, now = 1000, 0
     processor, dispatched = pipeline(clock=lambda: wall, monotonic=lambda: now)
-    processor.symbols = Mock(return_value=set())
+    processor.entry_eligible = Mock(return_value=False)
     args = (-123, 1, "long BTCUSDT entry CMP", 900)
     assert not processor.process(*args)
     assert not processor.process(-123, 2, args[2], 900)
-    processor.symbols.return_value = {"BTCUSDT"}
+    processor.entry_eligible.return_value = True
     wall += 200
     now = 3599
     assert not processor.process(*args)
-    assert processor.symbols.call_count == 2
+    assert processor.entry_eligible.call_count == 2
     wall = 1000
     assert processor.process(-123, 2, args[2], 900, edited=True, revision=950)
     now = 3600
@@ -352,7 +352,7 @@ def test_unavailable_revision_expires_independently_and_allows_distinct_correcti
 def test_same_timestamp_edits_and_acceptance_have_independent_retention():
     now = 0
     processor, dispatched = pipeline(monotonic=lambda: now)
-    processor.symbols = Mock(return_value=set())
+    processor.entry_eligible = Mock(return_value=False)
 
     def edit(text):
         return processor.process(-123, 1, text, 900, edited=True, revision=950)
@@ -361,12 +361,12 @@ def test_same_timestamp_edits_and_acceptance_have_independent_retention():
     assert not edit(first)
     now = 10
     assert not edit(second)
-    processor.symbols.return_value = {"BTCUSDT", "ETHUSDT"}
+    processor.entry_eligible.return_value = True
     now = 3599
     assert not edit(first)
     now = 3600
     assert not edit(second)
-    assert processor.symbols.call_count == 2
+    assert processor.entry_eligible.call_count == 2
     assert edit(first)
     now = 7199
     assert not edit(second)
@@ -396,7 +396,7 @@ def test_expiry_while_waiting_for_pipeline_lock_stops_before_deduplication(edite
     wall = 1000
     monotonic = Mock(return_value=0)
     processor, dispatched = pipeline(clock=lambda: wall, monotonic=monotonic)
-    processor.symbols = Mock(return_value={"BTCUSDT"})
+    processor.entry_eligible = Mock(side_effect=lambda signal: signal.symbol == "BTCUSDT")
     lock, waiting = observe_lock(processor)
     args = (-123, 1, "long BTCUSDT entry CMP", 700)
     with (ThreadPoolExecutor(max_workers=1) as pool,
@@ -408,7 +408,7 @@ def test_expiry_while_waiting_for_pipeline_lock_stops_before_deduplication(edite
         assert not delivery.result(timeout=5)
     monotonic.assert_not_called()
     parse.assert_not_called()
-    processor.symbols.assert_not_called()
+    processor.entry_eligible.assert_not_called()
     assert not dispatched and not processor._seen and not processor._dispatched
     wall = 1000
     assert processor.process(*args, edited=edited, revision=950)
@@ -418,7 +418,7 @@ def test_expiry_while_waiting_for_pipeline_lock_stops_before_deduplication(edite
 def test_retention_is_checked_and_started_after_waiting_for_pipeline_lock(available):
     now = 0
     processor, dispatched = pipeline(monotonic=lambda: now)
-    processor.symbols = Mock(return_value={"BTCUSDT"} if available else set())
+    processor.entry_eligible = Mock(return_value=available)
     args = (-123, 1, "long BTCUSDT entry CMP", 900)
     assert processor.process(*args) is available
     lock, waiting = observe_lock(processor)
@@ -429,8 +429,8 @@ def test_retention_is_checked_and_started_after_waiting_for_pipeline_lock(availa
             assert waiting.wait(5)
             now = 3600
         assert delivery.result(timeout=5) is available
-    assert processor.symbols.call_count == 2
-    processor.symbols.return_value = {"BTCUSDT"}
+    assert processor.entry_eligible.call_count == 2
+    processor.entry_eligible.return_value = True
     now = 7199
     assert not processor.process(*args)
     now = 7200
@@ -449,12 +449,12 @@ def test_new_pipeline_does_not_inherit_accepted_identities():
 
 def test_symbol_query_failure_is_not_unavailable_symbol():
     processor, dispatched = pipeline()
-    def fail():
+    def fail(signal):
         raise RuntimeError("unavailable")
-    processor.symbols = fail
+    processor.entry_eligible = fail
     with pytest.raises(RuntimeError):
         processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
-    processor.symbols = lambda: {"BTCUSDT"}
+    processor.entry_eligible = lambda signal: signal.symbol == "BTCUSDT"
     assert processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
 
 
@@ -462,12 +462,12 @@ def test_closing_admission_during_symbol_lookup_prevents_dispatch():
     processor, dispatched = pipeline()
     looking_up, release = Event(), Event()
 
-    def lookup():
+    def lookup(signal):
         looking_up.set()
         assert release.wait(5)
-        return {"BTCUSDT"}
+        return signal.symbol == "BTCUSDT"
 
-    processor.symbols = lookup
+    processor.entry_eligible = lookup
     with ThreadPoolExecutor(max_workers=1) as pool:
         delivery = pool.submit(processor.process, -123, 1, "long BTCUSDT entry CMP", 900)
         try:

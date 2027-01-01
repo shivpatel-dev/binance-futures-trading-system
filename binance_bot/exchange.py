@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .models import (
     OrderIdentity, Position, ProtectionCancellationResponse, ProtectionIntent, ProtectionObservation,
-    ProtectionPlacementOutcome, ProtectionSubmissionState,
+    ProtectionPlacementOutcome, ProtectionSubmissionState, Side, TradeSignal,
 )
 
 log = logging.getLogger(__name__)
@@ -18,6 +18,12 @@ log = logging.getLogger(__name__)
 TERMINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
 _ORDER_STATUSES = TERMINAL_ORDER_STATUSES | {"NEW", "PARTIALLY_FILLED"}
 _POSITION_SIDES = ("BOTH", "LONG", "SHORT")
+_CONTRACT_STATUSES = (
+    "PENDING_TRADING", "TRADING", "PRE_DELIVERING", "DELIVERING", "DELIVERED",
+    "PRE_SETTLE", "SETTLING", "CLOSE", "TRADING_HALT", "TRADING_CANCEL_ONLY",
+)
+_ORDER_TYPES = ("LIMIT", "MARKET", "STOP", "STOP_MARKET", "TAKE_PROFIT", "TAKE_PROFIT_MARKET",
+                "TRAILING_STOP_MARKET")
 _DECIMAL_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
 # Documented new-order rejections. A duplicate client ID or transport/server
 # error can leave an order under this identity and is deliberately excluded.
@@ -327,6 +333,38 @@ class Filters:
         return max(requested, minimum)
 
 
+def _allows_market_entry(row, side):
+    status = row.get("status")
+    if status not in _CONTRACT_STATUSES or row.get("contractStatus", status) != status:
+        raise ExchangeError("Invalid contract status")
+    types = row.get("orderTypes")
+    if (not isinstance(types, list) or not types or any(value not in _ORDER_TYPES for value in types)
+            or len(set(types)) != len(types)):
+        raise ExchangeError("Invalid symbol order types")
+
+    if "positionControlSide" in row:
+        raise ExchangeError("Misplaced position restriction")
+    filters = row.get("filters")
+    if not isinstance(filters, list):
+        raise ExchangeError("Invalid entry filters")
+    seen = set()
+    restriction = "NONE"
+    for item in filters:
+        kind = item.get("filterType") if isinstance(item, dict) else None
+        if not isinstance(kind, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", kind):
+            raise ExchangeError("Invalid entry filter type")
+        if kind in seen:
+            raise ExchangeError("Duplicate entry filter")
+        seen.add(kind)
+        if kind == "POSITION_RISK_CONTROL":
+            restriction = item.get("positionControlSide")
+            if restriction not in ("NONE", "LONG", "SHORT", "BOTH"):
+                raise ExchangeError("Invalid position restriction")
+        elif "positionControlSide" in item:
+            raise ExchangeError("Ambiguous position restriction")
+    return status == "TRADING" and "MARKET" in types and restriction not in ("BOTH", side.value)
+
+
 class BinanceExchange:
     def __init__(self, client, config):
         self.client = client
@@ -375,20 +413,41 @@ class BinanceExchange:
         except (BinanceOrderException, BinanceRequestException, ConnectionError, Timeout) as error:
             raise ExchangeError(f"{method} failed ({type(error).__name__})") from None
 
+    def _read_metadata(self):
+        if self._metadata is not None:
+            return self._metadata
+        data = self._call("futures_exchange_info")
+        if not isinstance(data, dict) or not isinstance(data.get("symbols"), list):
+            raise ExchangeError("Invalid exchange metadata")
+        records = {}
+        for row in data["symbols"]:
+            symbol = row.get("symbol") if isinstance(row, dict) else None
+            if not isinstance(symbol, str) or not symbol or symbol != symbol.strip():
+                raise ExchangeError("Invalid exchange metadata symbol row")
+            if symbol in records:
+                raise ExchangeError("Duplicate exchange metadata symbol")
+            records[symbol] = row
+        return records
+
     def metadata(self):
         with self._cache_lock:
-            if self._metadata is None:
-                data = self._call("futures_exchange_info")
-                if not isinstance(data, dict) or not isinstance(data.get("symbols"), list):
-                    raise ExchangeError("Invalid exchange metadata")
-                if any(not isinstance(row, dict) or not isinstance(row.get("symbol"), str)
-                       or not row["symbol"] for row in data["symbols"]):
-                    raise ExchangeError("Invalid exchange metadata symbol row")
-                self._metadata = {row["symbol"]: row for row in data["symbols"]}
+            self._metadata = self._read_metadata()
             return self._metadata
 
     def symbols(self):
+        """Metadata presence for startup probes, independent of entry permission."""
         return set(self.metadata())
+
+    def entry_eligible(self, signal: TradeSignal) -> bool:
+        if not isinstance(signal.side, Side):
+            return False
+        with self._cache_lock:
+            records = self._read_metadata()
+            row = records.get(signal.symbol)
+            eligible = row is not None and _allows_market_entry(row, signal.side)
+            # A failed first lookup must not publish an invalid snapshot on redelivery.
+            self._metadata = records
+            return eligible
 
     def filters(self, symbol):
         rows = self.metadata().get(symbol, {}).get("filters")
