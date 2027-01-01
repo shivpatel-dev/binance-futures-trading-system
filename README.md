@@ -8,7 +8,7 @@ The system accepts LONG/SHORT signals, waits for the requested entry conditions,
 
 ```text
 Telegram new/edited message
-  -> message extraction / deduplication / edit policy
+  -> message extraction / freshness / deduplication
   -> pure signal parser -> environment symbol validation
   -> trading work admission -> trading service -> Binance exchange adapter
   -> market entry / filled-price protection / monitoring / flat cleanup
@@ -154,14 +154,16 @@ Each write needs separate authorization. An authorized request can finish later,
 
 ## Message freshness and duplicate suppression
 
-The pipeline compares the local wall clock with Telegram's original creation time. An edit is eligible at 300 seconds and expires beyond 300 seconds. New messages have no age cutoff. Both follow the same symbol checks.
+New and edited messages must have an original Telegram creation time between **300 seconds ago and 5 seconds in the future**, inclusive, according to the local wall clock. An edit never restarts the window. The pipeline rejects missing, malformed or non-finite creation times without substituting the current time.
+
+The pipeline checks freshness before waiting for its lock, again after acquiring it (before deduplication and parsing), and once more after symbol validation immediately before requesting trading admission. A message that fails either early check skips parsing, symbol lookup and ignored-message diagnostics. If the final check fails, the pipeline removes only that delivery's provisional revision record. A later delivery must pass all checks again. Freshness enforcement ends when the pipeline requests admission.
 
 Two in-memory caches use monotonic elapsed time, so wall-clock adjustments do not change retention.
 
 - **Seen revision.** After acquiring the pipeline lock, the pipeline records the chat ID, message ID and revision (zero for originals, the edit timestamp or zero for edits). An incomplete signal or unavailable symbol suppresses that revision for 3,600 seconds. A distinct eligible edit can correct it immediately. A symbol lookup exception, busy symbol, full capacity, closed admission or failed handoff leaves the same revision eligible for later delivery.
 - **Accepted message.** A separate 3,600-second interval starts immediately when admission returns `Admission.ACCEPTED`, after validation and worker handoff. The pipeline suppresses all originals and edits with the same chat and message IDs, even if the symbol or direction changes. Neither duplicate deliveries nor worker activity reset the interval. Suppression continues if execution fails, times out, is canceled or skips entry.
 
-Each record expires at exactly 3,600 elapsed seconds. Deliveries at or after expiry still have to pass the usual freshness and admission checks. Restarting clears both caches, so a previously accepted message can dispatch again if redelivered.
+Each record expires at exactly 3,600 elapsed seconds. Restarting clears both caches. Neither expiry nor a restart extends the original freshness window.
 
 ## Tests
 

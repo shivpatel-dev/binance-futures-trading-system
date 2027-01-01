@@ -1,11 +1,14 @@
-from dataclasses import replace
+import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timezone
 from threading import Barrier, Event
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 import pytest
 from binance_bot.admission import Admission, TradingAdmission
 from binance_bot.config import Config
-from binance_bot.telegram import MessagePipeline
+from binance_bot.telegram import MessagePipeline, register_handlers
 
 
 def pipeline(*, initially_ready=True, clock=lambda: 1000, monotonic=lambda: 0):
@@ -99,21 +102,89 @@ def test_concurrent_original_and_revisions_share_identity_across_symbols():
     assert len(dispatched) == 1
 
 
-def test_edit_deadline_uses_original_creation_and_new_messages_have_no_age_limit():
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("created", [700, 1000, 1005])
+def test_inclusive_creation_time_window(edited, created):
+    processor, dispatched = pipeline()
+    assert processor.process(-123, 1, "long BTCUSDT entry CMP", created, edited=edited, revision=1000)
+    assert len(dispatched) == 1
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("created", [
+    699.999, 1005.001, None, "1000", object(), True, False, float("nan"), float("inf"), -float("inf"),
+])
+def test_invalid_or_expired_delivery_stops_before_lock_and_processing(edited, created):
+    # Keep booleans in range so numeric comparisons alone cannot reject them.
+    processor, dispatched = pipeline(clock=lambda: 100 if isinstance(created, bool) else 1000)
+    processor.symbols = Mock(return_value={"BTCUSDT"})
+    processor._lock = MagicMock()
+    with patch("binance_bot.telegram.parse_signal", return_value=None) as parse:
+        assert not processor.process(-123, 1, "long BTCUSDT entry CMP", created, edited=edited, revision=1000)
+    processor._lock.__enter__.assert_not_called()
+    parse.assert_not_called()
+    processor.symbols.assert_not_called()
+    assert not dispatched and not processor._seen and not processor._dispatched
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_telegram_handler_uses_original_date_even_for_recent_edit(edited, caplog):
+    from telethon import events
+
+    processor, dispatched = pipeline()
+    client = Mock()
+    register_handlers(client, processor, -123)
+    handle = client.add_event_handler.call_args_list[int(edited)].args[0]
+    event = Mock(spec=events.MessageEdited.Event if edited else events.NewMessage.Event,
+                 chat_id=-123, id=1, raw_text="long BTCUSDT entry CMP")
+    event.message = SimpleNamespace(edit_date=datetime.fromtimestamp(1000, timezone.utc))
+
+    async def deliver():
+        await handle(event)  # Missing creation date.
+        for date in (None, "synthetic-private-date", datetime.fromtimestamp(699, timezone.utc)):
+            event.message.date = date
+            await handle(event)
+        assert not dispatched and not processor._seen and not processor._dispatched
+        event.message.date = datetime.fromtimestamp(700, timezone.utc)
+        await handle(event)
+
+    asyncio.run(deliver())
+    assert len(dispatched) == 1
+    assert set(processor._seen) == {(-123, 1, 1000 if edited else 0)}
+    assert "synthetic-private-date" not in caplog.text
+    assert event.raw_text not in caplog.text
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("after_lookup", [1200.001, 894.999])
+def test_freshness_failure_after_lookup_releases_only_current_revision(edited, after_lookup):
     wall = 1000
     processor, dispatched = pipeline(clock=lambda: wall)
-    args = (-123, 1, "long BTCUSDT entry CMP", 700)
-    assert processor.process(*args, edited=True, revision=1000)
-    wall = 1000.001
-    assert not processor.process(-123, 2, args[2], 700, edited=True, revision=1000)
-    wall += 86400
-    assert processor.process(-123, 2, args[2], 700)
+    assert processor.process(-123, 1, "long BTCUSDT entry CMP", 900)
+    assert not processor.process(-123, 2, "incomplete", 900, edited=True, revision=950)
+    seen, accepted = processor._seen.copy(), processor._dispatched.copy()
+
+    def lookup():
+        nonlocal wall
+        wall = after_lookup
+        return {"BTCUSDT"}
+
+    processor.symbols = lookup
+    args = (-123, 2, "long BTCUSDT entry CMP", 900)
+    with patch.object(processor.admission, "submit") as submit:
+        assert not processor.process(*args, edited=edited, revision=960)
+        submit.assert_not_called()
+    assert processor._seen == seen and processor._dispatched == accepted
+    wall = 1000
+    processor.symbols = lambda: {"BTCUSDT"}
+    assert processor.process(*args, edited=edited, revision=960)
+    assert not processor.process(*args, edited=edited, revision=960)
     assert len(dispatched) == 2
 
 
 @pytest.mark.parametrize("validation,handoff", [(0, 0), (10, 0), (0, 10), (7, 3), (3600, 0)])
 def test_full_retention_from_acceptance_across_original_and_changed_edits(validation, handoff):
-    now = 50
+    wall, now = 1200, 50
 
     def symbols():
         nonlocal now
@@ -121,17 +192,20 @@ def test_full_retention_from_acceptance_across_original_and_changed_edits(valida
         return {"BTCUSDT", "ETHUSDT"}
 
     def submit(signal):
-        nonlocal now
+        nonlocal wall, now
+        # Expiry during handoff cannot undo acceptance.
+        wall += handoff
         now += handoff
         return Admission.ACCEPTED
 
     admission = Mock(ready=True)
     admission.submit.side_effect = submit
     processor = MessagePipeline(Config(telegram_channel_id=-123), symbols, admission,
-                                clock=lambda: 1000, monotonic=lambda: now)
+                                clock=lambda: wall, monotonic=lambda: now)
     args = (-123, 1, "long BTCUSDT entry CMP", 900)
     assert processor.process(*args)
     accepted = now
+    wall = 1000  # Keep redeliveries fresh to isolate monotonic retention.
     for elapsed in (0, 3599, 3599.999):
         now = accepted + elapsed
         assert not processor.process(*args)
@@ -150,6 +224,8 @@ def test_wall_clock_changes_do_not_move_dispatch_expiry(jump, elapsed):
     wall += jump
     now = 1
     assert not processor.process(*args)
+    wall = 1000
+    assert not processor.process(*args)
     now = elapsed
     assert processor.process(*args)
     assert len(dispatched) == 2
@@ -163,7 +239,7 @@ def test_unavailable_revision_expires_independently_and_allows_distinct_correcti
     assert not processor.process(*args)
     assert not processor.process(-123, 2, args[2], 900)
     processor.symbols.return_value = {"BTCUSDT"}
-    wall += 3600
+    wall += 200
     now = 3599
     assert not processor.process(*args)
     assert processor.symbols.call_count == 2
@@ -175,13 +251,7 @@ def test_unavailable_revision_expires_independently_and_allows_distinct_correcti
     assert len(dispatched) == 2
 
 
-@pytest.mark.parametrize("available", [False, True])
-def test_retention_is_checked_and_started_after_waiting_for_pipeline_lock(available):
-    now = 0
-    processor, dispatched = pipeline(monotonic=lambda: now)
-    processor.symbols = Mock(return_value={"BTCUSDT"} if available else set())
-    args = (-123, 1, "long BTCUSDT entry CMP", 900)
-    assert processor.process(*args) is available
+def observe_lock(processor):
     lock, waiting = processor._lock, Event()
 
     class ObservedLock:
@@ -193,6 +263,40 @@ def test_retention_is_checked_and_started_after_waiting_for_pipeline_lock(availa
             lock.release()
 
     processor._lock = ObservedLock()
+    return lock, waiting
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_expiry_while_waiting_for_pipeline_lock_stops_before_deduplication(edited):
+    wall = 1000
+    monotonic = Mock(return_value=0)
+    processor, dispatched = pipeline(clock=lambda: wall, monotonic=monotonic)
+    processor.symbols = Mock(return_value={"BTCUSDT"})
+    lock, waiting = observe_lock(processor)
+    args = (-123, 1, "long BTCUSDT entry CMP", 700)
+    with (ThreadPoolExecutor(max_workers=1) as pool,
+          patch("binance_bot.telegram.parse_signal", return_value=None) as parse):
+        with lock:
+            delivery = pool.submit(processor.process, *args, edited=edited, revision=950)
+            assert waiting.wait(5)
+            wall = 1000.001
+        assert not delivery.result(timeout=5)
+    monotonic.assert_not_called()
+    parse.assert_not_called()
+    processor.symbols.assert_not_called()
+    assert not dispatched and not processor._seen and not processor._dispatched
+    wall = 1000
+    assert processor.process(*args, edited=edited, revision=950)
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_retention_is_checked_and_started_after_waiting_for_pipeline_lock(available):
+    now = 0
+    processor, dispatched = pipeline(monotonic=lambda: now)
+    processor.symbols = Mock(return_value={"BTCUSDT"} if available else set())
+    args = (-123, 1, "long BTCUSDT entry CMP", 900)
+    assert processor.process(*args) is available
+    lock, waiting = observe_lock(processor)
     now = 3590
     with ThreadPoolExecutor(max_workers=1) as pool:
         with lock:

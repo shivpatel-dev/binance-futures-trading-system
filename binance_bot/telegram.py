@@ -8,6 +8,8 @@ from .admission import Admission
 from .signal_parser import parse_signal
 
 log = logging.getLogger(__name__)
+MAX_MESSAGE_AGE_SECONDS = 300
+FUTURE_TOLERANCE_SECONDS = 5
 RETENTION_SECONDS = 3600
 
 
@@ -51,13 +53,21 @@ class MessagePipeline:
                 if not self._processing:
                     self._idle.notify_all()
 
+    def _is_fresh(self, created_at):
+        if type(created_at) not in (int, float):
+            return False
+        now = self.clock()
+        return now - MAX_MESSAGE_AGE_SECONDS <= created_at <= now + FUTURE_TOLERANCE_SECONDS
+
     def _process(self, chat_id, message_id, text, created_at, edited, revision):
-        if edited and self.clock() - created_at > 300:
-            log.info("Ignored expired message edit")
+        if not self._is_fresh(created_at):
+            log.info("Ignored message with invalid or out-of-window creation time")
             return False
         identity = (chat_id, message_id)
         key = (*identity, revision if edited else 0)
         with self._lock:
+            if not self._is_fresh(created_at):
+                return False
             now = self.monotonic()
             self._seen = {k: v for k, v in self._seen.items() if now - v < RETENTION_SECONDS}
             self._dispatched = {k: v for k, v in self._dispatched.items() if now - v < RETENTION_SECONDS}
@@ -74,6 +84,9 @@ class MessagePipeline:
             try:
                 if signal.symbol not in self.symbols():
                     self.notify(f"[{signal.symbol}] Unavailable in configured environment")
+                    return False
+                if not self._is_fresh(created_at):
+                    self._seen.pop(key, None)
                     return False
                 outcome = self.admission.submit(signal)
             except BaseException:
@@ -146,10 +159,13 @@ def register_handlers(client, pipeline, channel):
             return
         try:
             edited = isinstance(event, events.MessageEdited.Event)
-            date = event.message.edit_date if edited else event.message.date
+            created = getattr(event.message, "date", None)
+            if created is None:
+                return
+            edit_date = event.message.edit_date if edited else None
             await asyncio.to_thread(pipeline.process, event.chat_id, event.id, event.raw_text,
-                                    event.message.date.timestamp(), edited=edited,
-                                    revision=date.timestamp() if date else 0)
+                                    created.timestamp(), edited=edited,
+                                    revision=edit_date.timestamp() if edit_date else 0)
         except Exception as error:
             log.error("Message processing failed (%s)", type(error).__name__)
 
