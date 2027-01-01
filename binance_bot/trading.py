@@ -30,6 +30,10 @@ _PROTECTION_REPAIR_SECONDS = 600
 _UNKNOWN_PROTECTION = (ProtectionState.UNKNOWN, ProtectionState.UNKNOWN)
 
 
+class _EntryTimedOut(Exception):
+    """Local expiry before entry authorization, including while waiting for the SDK."""
+
+
 def protection_prices(average: Decimal, side: Side, percent: Decimal):
     distance = percent if side == Side.LONG else -percent
     return average * (1 + distance), average * (1 - distance)
@@ -65,13 +69,23 @@ class TradingService:
 
     def execute(self, signal):
         with self._symbol_lock(signal.symbol):
-            return self._execute(signal)
+            try:
+                return self._execute(signal)
+            except _EntryTimedOut as error:
+                # Report only after releasing the SDK lock and any unused reservation.
+                self.alert(f"[{signal.symbol}] {error}")
+                return None
 
-    def _authorize_mutation(self, record_intent=None):
+    def _check_entry_deadline(self, deadline, *, waiting=False):
+        if deadline is not None and self.clock() >= deadline:
+            raise _EntryTimedOut("Entry range timed out" if waiting else "Entry timed out before submission")
+
+    def _authorize_mutation(self, record_intent=None, *, entry_deadline=None):
         # Called with the SDK request lock held. Never hold this lock across I/O.
         with self._mutation_boundary:
             if self.stop.is_set():
                 return False
+            self._check_entry_deadline(entry_deadline)
             if record_intent is not None:
                 record_intent()
             return True
@@ -85,33 +99,44 @@ class TradingService:
             self.alert(f"[{signal.symbol}] Symbol already reserved; entry skipped")
             return None
         filters = self.exchange.filters(signal.symbol)
-        deadline = self.clock() + self.config.order_lifetime_sec
+        entry_deadline = None
+        if signal.mode != EntryMode.CMP:
+            entry_deadline = self.clock() + self.config.order_lifetime_sec
         next_wait_alert = None
         while not self.stop.is_set():
+            self._check_entry_deadline(entry_deadline, waiting=True)
             mark = self.exchange.mark_price(signal.symbol)
+            self._check_entry_deadline(entry_deadline, waiting=True)
             if signal.mode == EntryMode.CMP or signal.bounds[0] <= mark <= signal.bounds[1]:
                 break
-            now = self.clock()
-            if now >= deadline:
-                self.alert(f"[{signal.symbol}] Entry range timed out")
-                return None
-            if self.config.verbose_alerts and (next_wait_alert is None or now >= next_wait_alert):
-                self.alert(f"[{signal.symbol}] Waiting for entry range")
-                next_wait_alert = now + 30
+            if self.config.verbose_alerts:
+                now = self.clock()
+                if next_wait_alert is None or now >= next_wait_alert:
+                    self.alert(f"[{signal.symbol}] Waiting for entry range")
+                    next_wait_alert = now + 30
             self.wait(1)
         else:
             return None
         price = Decimal(filters.price(mark))
         quantity = filters.size(self.config.trade_amount * self.config.default_leverage, price)
+        self._check_entry_deadline(entry_deadline)
         if self.config.dry_run:
             tp, sl = protection_prices(price, signal.side, self.config.tpsl_pct)
-            self.alert(f"[{signal.symbol}] DRY_RUN MARKET qty={quantity} near {price}; TP={filters.price(tp)} SL={filters.price(sl)}")
+            message = (f"[{signal.symbol}] DRY_RUN MARKET qty={quantity} near {price}; "
+                       f"TP={filters.price(tp)} SL={filters.price(sl)}")
+            self._check_entry_deadline(entry_deadline)
+            self.alert(message)
             return tp, sl
         if self.stop.is_set():
             return None
         try:
             dual = self.exchange.dual_side(refresh=True)
-            if not self.exchange.position(signal.symbol, dual=dual).flat or self.exchange.open_orders(signal.symbol):
+            self._check_entry_deadline(entry_deadline)
+            position = self.exchange.position(signal.symbol, dual=dual)
+            self._check_entry_deadline(entry_deadline)
+            blocked = not position.flat or bool(self.exchange.open_orders(signal.symbol))
+            self._check_entry_deadline(entry_deadline)
+            if blocked:
                 self.alert(f"[{signal.symbol}] Existing exposure or open orders; entry skipped")
                 return None
         except ExchangeError:
@@ -121,6 +146,7 @@ class TradingService:
             return None
         intent = EntryIntent(signal, f"bfts{uuid4().hex}", filters.quantity(quantity),
                              signal.side.value if dual else "BOTH")
+        self._check_entry_deadline(entry_deadline)
         context = ActiveOrder(signal, None, intent=intent, entry_state=EntryState.RESERVED)
         with self._lock:
             self._active[signal.symbol] = context
@@ -129,11 +155,17 @@ class TradingService:
             context.entry_state = EntryState.UNCERTAIN
 
         try:
-            self.exchange.leverage(signal.symbol, self.config.default_leverage, authorize=self._authorize_mutation)
+            self.exchange.leverage(
+                signal.symbol, self.config.default_leverage,
+                authorize=lambda: self._authorize_mutation(entry_deadline=entry_deadline),
+            )
             if self.stop.is_set():
                 return None
+            self._check_entry_deadline(entry_deadline)
             try:
-                result = self.exchange.entry(intent, authorize=lambda: self._authorize_mutation(record_submission))
+                result = self.exchange.entry(
+                    intent, authorize=lambda: self._authorize_mutation(record_submission, entry_deadline=entry_deadline),
+                )
                 self._confirm_entry(context, result)
             except OrderRejected:
                 context.entry_state = EntryState.NO_FILL
@@ -154,8 +186,8 @@ class TradingService:
                 self.alert(f"[{signal.symbol}] Entry {intent.client_order_id} submission uncertain; reservation retained")
                 self.wake.set()
 
-        deadline = self.clock() + self.config.order_lifetime_sec
-        while not self.stop.is_set() and self.clock() < deadline:
+        confirmation_deadline = self.clock() + self.config.order_lifetime_sec
+        while not self.stop.is_set() and self.clock() < confirmation_deadline:
             try:
                 if self.reconcile(context):
                     if context.entry_state == EntryState.NO_FILL:

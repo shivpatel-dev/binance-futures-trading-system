@@ -77,7 +77,7 @@ All supported variables are listed in `.env.example`. Key settings:
 | --- | --- |
 | `TRADE_AMOUNT` | Margin in USDT; requested notional is margin multiplied by `DEFAULT_LEVERAGE` |
 | `TPSL_PCT` | Fraction of filled average; `0.01` means 1% on each side |
-| `ORDER_LIFETIME_SEC` | Range wait and initial fill-confirmation window |
+| `ORDER_LIFETIME_SEC` | Time to authorize a single-price or range entry and, separately, the initial fill-confirmation window for any acknowledged entry |
 | `PARTIAL_POLICY` | `ATTACH_AND_CANCEL` only; partial entries are canceled, re-read, then protected |
 | `WORKING_TYPE` | `MARK_PRICE` or `CONTRACT_PRICE` for stop trigger |
 | `WEBSOCKET_ENABLED` | Optional user-data wakeups outside dry-run. Set `false` for REST polling only. |
@@ -146,7 +146,11 @@ Separate targets with whitespace, comma and space, or a hyphen as in `110-120` o
 
 The parser rejects the whole message for an incomplete or repeated field, extra text outside the grammar, mixed setups (even for the same symbol), or standalone `cancel`, `canceled` or `cancelled`. It no longer extracts a price from `reentry 100`, `Entry-100`, `Entry - 100`, `Entry 100-`, `Entry 100 110` or `Entry 100-110-120`. A malformed TP or SL also invalidates the setup. Rejection occurs before symbol lookup or trading admission and follows the existing ignored-message diagnostic settings.
 
-CMP enters at market immediately; ranges wait for the mark to fall inside inclusive bounds. Single-price messages retain the actual old runtime behavior: an exact-price range. The old ±0.3% branch was unreachable for parser-produced signals and has been removed, rather than silently changing entry rules.
+CMP proceeds directly to market-entry preparation without a price deadline. A single price requires an exact mark match. A range includes both endpoints.
+
+For either numeric form, one monotonic `ORDER_LIFETIME_SEC` window starts immediately after the worker retrieves the symbol filters. The mark must qualify before the deadline. Waiting, quote retrieval, sizing, admission reads and SDK lock waits all count toward the same window. At or after the deadline, the service cannot report a successful hypothetical dry run or authorize a new leverage change or market entry.
+
+Each write needs separate authorization. An authorized request can finish later, so leverage can change even if the entry times out. An acknowledged entry gets a fresh `ORDER_LIFETIME_SEC` window for initial fill confirmation. The 600-second protection repair window starts separately when the terminal fill and average price are confirmed. [Entry authorization and reconciliation](docs/ENTRY_OWNERSHIP.md#implemented-entry-submission-and-reconciliation)
 
 The pipeline suppresses duplicates and edits for one hour after accepting a message for dispatch, even if the task later fails or is canceled. A distinct edit can correct a rejected signal within five minutes of original creation. New and edited messages receive identical symbol checks. The cache is in memory and resets on restart.
 
