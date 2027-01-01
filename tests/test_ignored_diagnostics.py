@@ -106,11 +106,25 @@ def test_only_ordinary_alerts_follow_target(output, drain_notifications, target,
     ]
 
 
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("created", [699, 1006, None, float("nan")])
+def test_freshness_rejection_skips_ignored_diagnostics(output, edited, created):
+    config = Config(telegram_channel_id=-123, dump_ignored=True, dump_ignored_to_me=True,
+                    alert_enabled=True, verbose_alerts=True)
+    notify, forward = Mock(), Mock()
+    processor = MessagePipeline(config, Mock(), Mock(ready=True), notify,
+                                send_ignored_sample=forward, clock=lambda: 1000)
+    assert not processor.process(-123, 1, RAW, created, edited=edited, revision=1000)
+    output.assert_not_called()
+    notify.assert_not_called()
+    forward.assert_not_called()
+
+
 def test_missing_private_callback_never_uses_generic_callback(output):
     config = Config(telegram_channel_id=-123, dump_ignored=True, dump_ignored_to_me=True,
                     alert_enabled=True, verbose_alerts=True)
     notify = Mock()
-    processor = MessagePipeline(config, Mock(), Mock(ready=True), notify)
+    processor = MessagePipeline(config, Mock(), Mock(ready=True), notify, clock=lambda: 100)
     assert not processor.process(-123, 1, RAW, 90)
     output().write.assert_called_once_with(f"\n---\n{RAW}\n")
     notify.assert_called_once_with(VERBOSE)
