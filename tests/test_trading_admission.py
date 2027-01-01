@@ -23,6 +23,54 @@ def running_workers():
         workers.shutdown()
 
 
+def test_delayed_handoff_starts_full_retention_and_entry_timeout_does_not_reset_it():
+    now = 0
+    config = Config(telegram_channel_id=-123, order_lifetime_sec=2)
+    exchange, alerts = FakeExchange(), []
+    start, finished = Event(), Event()
+
+    def wait(seconds):
+        nonlocal now
+        now += seconds
+
+    service = TradingService(config, exchange, alerts.append, clock=lambda: now, wait=wait)
+    with running_workers() as workers:
+        handoff = workers.handoff
+        job = None
+
+        def delayed_handoff(run):
+            nonlocal now, job
+
+            def gated_run():
+                assert start.wait(5)
+                return run()
+
+            job = handoff(gated_run)
+            now += 10
+            return job
+
+        admission = TradingAdmission(workers, service.execute, alerts.append, initially_ready=True)
+        pipeline = MessagePipeline(config, exchange.symbols, admission, clock=lambda: 1000, monotonic=lambda: now)
+        args = (-123, 1, "long BTCUSDT entry 80-90", 900)
+        try:
+            with patch.object(workers, "handoff", delayed_handoff):
+                assert pipeline.process(*args)
+            accepted = now
+            # Registered after admission's callback, so the symbol is free on wakeup.
+            job.add_done_callback(lambda _: finished.set())
+            now += 20
+        finally:
+            start.set()
+        assert finished.wait(5)
+        assert alerts == ["[BTCUSDT] Entry range timed out"]
+        assert not admission._outstanding
+        now = accepted + 3599
+        assert not pipeline.process(*args)
+        now = accepted + 3600
+        assert pipeline.process(-123, 1, "short BTCUSDT entry CMP", 900, edited=True, revision=950)
+    assert not exchange.created
+
+
 def test_same_symbol_burst_does_not_starve_unrelated_range_wait(caplog):
     config = Config(telegram_channel_id=-123, verbose_alerts=True)
     btc_waiting, eth_waiting, release = Event(), Event(), Event()
@@ -92,12 +140,14 @@ def test_concurrent_burst_reserves_four_unique_symbols_without_queueing():
 
 @pytest.mark.parametrize("finish", ["success", "failure", "cancel"])
 def test_capacity_and_revision_eligibility_after_completion(caplog, finish):
+    now = 0
     workers, notify = Mock(), Mock()
-    futures = [Future() for _ in range(6)]
+    futures = [Future() for _ in range(7)]
     workers.handoff.side_effect = futures
     admission = TradingAdmission(workers, pytest.fail, notify, initially_ready=True)
     symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT"]
-    pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda: symbols, admission, clock=lambda: 1000)
+    pipeline = MessagePipeline(Config(telegram_channel_id=-123), lambda: symbols, admission,
+                               clock=lambda: 1000, monotonic=lambda: now)
     for i, symbol in enumerate(symbols[:4]):
         assert pipeline.process(-123, i, f"long {symbol} entry CMP", 900)
 
@@ -108,6 +158,7 @@ def test_capacity_and_revision_eligibility_after_completion(caplog, finish):
     assert "symbol busy" in caplog.text and "capacity exhausted" in caplog.text
     assert workers.handoff.call_count == 4
 
+    now = 30
     if finish == "success":
         futures[0].set_result(None)
     elif finish == "failure":
@@ -121,16 +172,22 @@ def test_capacity_and_revision_eligibility_after_completion(caplog, finish):
         notify.assert_not_called()
 
     # Even cancellation retains the accepted identity, including across edits.
-    assert not pipeline.process(-123, 0, "long BTCUSDT entry CMP", 900)
-    assert not pipeline.process(-123, 0, "long ADAUSDT entry CMP", 900, edited=True, revision=960)
+    for now in (30, 3599):
+        assert not pipeline.process(-123, 0, "long BTCUSDT entry CMP", 900)
+        assert not pipeline.process(-123, 0, "long ADAUSDT entry CMP", 900, edited=True, revision=960)
     assert workers.handoff.call_count == 4
     assert pipeline.process(*busy, edited=True, revision=950)
     assert not pipeline.process(*full)
     futures[1].set_result(None)
     assert pipeline.process(*full)
     assert workers.handoff.call_count == 6
-    for future in futures[2:]:
+    for future in futures[2:6]:
         future.set_result(None)
+    assert not admission._outstanding
+
+    now = 3600
+    assert pipeline.process(-123, 0, "long BTCUSDT entry CMP", 900)
+    futures[6].set_result(None)
     assert not admission._outstanding
 
 
