@@ -8,13 +8,14 @@ from .admission import Admission
 from .signal_parser import parse_signal
 
 log = logging.getLogger(__name__)
+RETENTION_SECONDS = 3600
 
 
 class MessagePipeline:
     def __init__(self, config, symbols, admission, notify=lambda message: None, *,
-                 send_ignored_sample=None, clock=time.time):
+                 send_ignored_sample=None, clock=time.time, monotonic=time.monotonic):
         self.config, self.symbols, self.admission = config, symbols, admission
-        self.notify, self.clock = notify, clock
+        self.notify, self.clock, self.monotonic = notify, clock, monotonic
         self.send_ignored_sample = send_ignored_sample
         self._seen, self._dispatched = {}, {}
         self._lock = threading.Lock()
@@ -51,15 +52,15 @@ class MessagePipeline:
                     self._idle.notify_all()
 
     def _process(self, chat_id, message_id, text, created_at, edited, revision):
-        now = self.clock()
-        if edited and now - created_at > 300:
+        if edited and self.clock() - created_at > 300:
             log.info("Ignored expired message edit")
             return False
         identity = (chat_id, message_id)
         key = (*identity, revision if edited else 0)
         with self._lock:
-            self._seen = {k: v for k, v in self._seen.items() if now - v < 3600}
-            self._dispatched = {k: v for k, v in self._dispatched.items() if now - v < 3600}
+            now = self.monotonic()
+            self._seen = {k: v for k, v in self._seen.items() if now - v < RETENTION_SECONDS}
+            self._dispatched = {k: v for k, v in self._dispatched.items() if now - v < RETENTION_SECONDS}
             if key in self._seen or identity in self._dispatched:
                 return False
             self._seen[key] = now
@@ -82,7 +83,8 @@ class MessagePipeline:
                 self._seen.pop(key, None)
                 log.warning("[%s] Trading dispatch rejected (%s)", signal.symbol, outcome.value)
                 return False
-            self._dispatched[identity] = now
+            # Validation and worker handoff do not count toward accepted retention.
+            self._dispatched[identity] = self.monotonic()
             return True
 
     def _record_ignored(self, text):

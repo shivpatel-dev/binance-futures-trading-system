@@ -152,7 +152,16 @@ For either numeric form, one monotonic `ORDER_LIFETIME_SEC` window starts immedi
 
 Each write needs separate authorization. An authorized request can finish later, so leverage can change even if the entry times out. An acknowledged entry gets a fresh `ORDER_LIFETIME_SEC` window for initial fill confirmation. The 600-second protection repair window starts separately when the terminal fill and average price are confirmed. [Entry authorization and reconciliation](docs/ENTRY_OWNERSHIP.md#implemented-entry-submission-and-reconciliation)
 
-The pipeline suppresses duplicates and edits for one hour after accepting a message for dispatch, even if the task later fails or is canceled. A distinct edit can correct a rejected signal within five minutes of original creation. New and edited messages receive identical symbol checks. The cache is in memory and resets on restart.
+## Message freshness and duplicate suppression
+
+The pipeline compares the local wall clock with Telegram's original creation time. An edit is eligible at 300 seconds and expires beyond 300 seconds. New messages have no age cutoff. Both follow the same symbol checks.
+
+Two in-memory caches use monotonic elapsed time, so wall-clock adjustments do not change retention.
+
+- **Seen revision.** After acquiring the pipeline lock, the pipeline records the chat ID, message ID and revision (zero for originals, the edit timestamp or zero for edits). An incomplete signal or unavailable symbol suppresses that revision for 3,600 seconds. A distinct eligible edit can correct it immediately. A symbol lookup exception, busy symbol, full capacity, closed admission or failed handoff leaves the same revision eligible for later delivery.
+- **Accepted message.** A separate 3,600-second interval starts immediately when admission returns `Admission.ACCEPTED`, after validation and worker handoff. The pipeline suppresses all originals and edits with the same chat and message IDs, even if the symbol or direction changes. Neither duplicate deliveries nor worker activity reset the interval. Suppression continues if execution fails, times out, is canceled or skips entry.
+
+Each record expires at exactly 3,600 elapsed seconds. Deliveries at or after expiry still have to pass the usual freshness and admission checks. Restarting clears both caches, so a previously accepted message can dispatch again if redelivered.
 
 ## Tests
 
