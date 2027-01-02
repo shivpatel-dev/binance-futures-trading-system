@@ -108,7 +108,11 @@ Dry run uses the same four workers for simulated execution. It skips the protect
 
 ## New entry eligibility
 
-The message pipeline checks the signal before requesting a trading slot. The trading service repeats the check before a price wait, dry-run report, leverage change or market entry. Both use the adapter's cached [exchange information](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information). A startup probe checks only whether a symbol is listed. The snapshot is not refreshed for each signal or during a price wait, so later exchange changes can go undetected.
+Each adapter shares one [exchange information](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information) snapshot across startup probes, message handling, trading workers and protection monitoring. It expires at exactly **60 seconds** of monotonic time from the start of the successful SDK read attempt. Cache hits and failures never extend that interval. Exchange changes can go undetected within the interval.
+
+The first lookup on a cold or expired cache refreshes it on demand. Concurrent callers waiting for that read share its result or failure, including the usual bounded transport retries. There is no background refresh. The adapter checks the response structure and unique symbol identities before replacing the snapshot. A failed, malformed or already expired refresh cannot authorize work using stale data. Each symbol's rules are validated separately. A malformed record makes the next lookup for that symbol refresh the snapshot, while other valid records remain usable. A symbol missing from a fresh snapshot stays unavailable until refresh.
+
+A startup probe checks only whether a symbol is listed. The message pipeline validates eligibility and sizing filters before requesting a trading slot. The worker independently validates them before waiting for a price and again when the price qualifies, including for CMP. It uses the same snapshot for sizing, dry-run success and authorization of each entry write. Expiry or replacement before authorization blocks the affected operation. A refresh consumes time on any running entry deadline. [Entry authorization](docs/ENTRY_OWNERSHIP.md#implemented-entry-submission-and-reconciliation)
 
 Opening a position requires one unambiguous symbol record with status `TRADING` and a valid `orderTypes` list containing `MARKET`. The optional [`POSITION_RISK_CONTROL` filter](https://developers.binance.com/docs/derivatives/usds-margined-futures/common-definition) applies to the signal direction in both one-way and hedge modes, even when the order uses position side `BOTH`.
 
@@ -121,7 +125,7 @@ Opening a position requires one unambiguous symbol record with status `TRADING` 
 
 All other entry checks still apply. A known restriction or unavailable symbol suppresses only that message revision. A failed lookup or invalid metadata, including duplicate symbol records, conflicting filters or unknown restrictions, blocks entry and leaves the revision eligible for redelivery.
 
-These checks apply only to opening exposure. A restriction supplies no evidence of a fill or a flat position and cannot release a reservation. Position and order reads, entry reconciliation, protection and cleanup continue under the existing [ownership rules](docs/ENTRY_OWNERSHIP.md).
+New-entry restrictions apply only to opening exposure. A restriction or metadata failure supplies no evidence of a fill, a flat position or protection coverage. Position and order reads, reconciliation and cleanup continue under the existing [ownership rules](docs/ENTRY_OWNERSHIP.md). Placing or repairing [protection](docs/PROTECTION_VERIFICATION.md#placement-outcomes) requires current filters for each write, independently of new-entry eligibility.
 
 ## Trading work admission
 

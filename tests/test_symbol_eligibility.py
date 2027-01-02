@@ -171,8 +171,9 @@ def test_restriction_preserves_uncertain_entry_and_protection_of_reconciled_fill
     sdk.futures_create_order.side_effect = lose_ack
     context = service.execute(signal())
     assert context.entry_state == EntryState.UNCERTAIN
-    row = service.exchange.metadata()["BTCUSDT"]
+    row = sdk.futures_exchange_info.return_value["symbols"][0]
     row["filters"] = [*row["filters"], control("BOTH")]
+    scenario.now[0] += 60
     assert not service.exchange.entry_eligible(signal())
     assert not service.cleanup_if_flat("BTCUSDT")
     assert service._active["BTCUSDT"] is context
@@ -189,7 +190,8 @@ def test_restriction_preserves_uncertain_entry_and_protection_of_reconciled_fill
 def test_cancel_only_still_allows_owned_cleanup_after_observed_flatness():
     scenario = CleanupScenario(dual=True)
     exchange = scenario.service.exchange
-    exchange.metadata()["BTCUSDT"]["status"] = "TRADING_CANCEL_ONLY"
+    scenario.client.futures_exchange_info.return_value["symbols"][0]["status"] = "TRADING_CANCEL_ONLY"
+    scenario.now[0] += 60
     assert not exchange.entry_eligible(signal())
     scenario.expose(long="5")
     assert not scenario.cleanup()

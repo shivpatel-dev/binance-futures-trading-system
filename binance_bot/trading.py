@@ -30,8 +30,8 @@ _PROTECTION_REPAIR_SECONDS = 600
 _UNKNOWN_PROTECTION = (ProtectionState.UNKNOWN, ProtectionState.UNKNOWN)
 
 
-class _EntryTimedOut(Exception):
-    """Local expiry before entry authorization, including while waiting for the SDK."""
+class _EntrySkipped(Exception):
+    """Local deadline or metadata check prevented entry before submission."""
 
 
 def protection_prices(average: Decimal, side: Side, percent: Decimal):
@@ -71,24 +71,41 @@ class TradingService:
         with self._symbol_lock(signal.symbol):
             try:
                 return self._execute(signal)
-            except _EntryTimedOut as error:
+            except _EntrySkipped as error:
                 # Report only after releasing the SDK lock and any unused reservation.
                 self.alert(f"[{signal.symbol}] {error}")
                 return None
 
     def _check_entry_deadline(self, deadline, *, waiting=False):
         if deadline is not None and self.clock() >= deadline:
-            raise _EntryTimedOut("Entry range timed out" if waiting else "Entry timed out before submission")
+            raise _EntrySkipped("Entry range timed out" if waiting else "Entry timed out before submission")
 
-    def _authorize_mutation(self, record_intent=None, *, entry_deadline=None):
+    def _check_entry_metadata(self, generation, deadline):
+        if not self.exchange.metadata_current(generation):
+            raise _EntrySkipped("Exchange metadata no longer current; entry skipped")
+        # Waiting for the metadata lock consumes the original entry window.
+        self._check_entry_deadline(deadline)
+
+    def _authorize_mutation(self, record_intent=None, *, entry_deadline=None, generation=None):
         # Called with the SDK request lock held. Never hold this lock across I/O.
         with self._mutation_boundary:
             if self.stop.is_set():
                 return False
             self._check_entry_deadline(entry_deadline)
+            if generation is not None:
+                self._check_entry_metadata(generation, entry_deadline)
             if record_intent is not None:
                 record_intent()
             return True
+
+    def _entry_rules(self, signal):
+        try:
+            rules = self.exchange.entry_rules(signal)
+        except ExchangeError:
+            raise _EntrySkipped("Entry eligibility unknown; entry skipped") from None
+        if rules is None:
+            raise _EntrySkipped("Ineligible for new entry; entry skipped")
+        return rules
 
     def _execute(self, signal):
         if self.stop.is_set():
@@ -98,15 +115,7 @@ class TradingService:
         if owned:
             self.alert(f"[{signal.symbol}] Symbol already reserved; entry skipped")
             return None
-        try:
-            eligible = self.exchange.entry_eligible(signal)
-        except ExchangeError:
-            self.alert(f"[{signal.symbol}] Entry eligibility unknown; entry skipped")
-            return None
-        if not eligible:
-            self.alert(f"[{signal.symbol}] Ineligible for new entry; entry skipped")
-            return None
-        filters = self.exchange.filters(signal.symbol)
+        self._entry_rules(signal)
         entry_deadline = None
         if signal.mode != EntryMode.CMP:
             entry_deadline = self.clock() + self.config.order_lifetime_sec
@@ -125,6 +134,10 @@ class TradingService:
             self.wait(1)
         else:
             return None
+        # A qualifying quote can arrive after the original rules have expired.
+        # Bind all sizing and both authorizations to this one generation.
+        filters, generation = self._entry_rules(signal)
+        self._check_entry_deadline(entry_deadline)
         price = Decimal(filters.price(mark))
         quantity = filters.size(self.config.trade_amount * self.config.default_leverage, price)
         self._check_entry_deadline(entry_deadline)
@@ -133,6 +146,7 @@ class TradingService:
             message = (f"[{signal.symbol}] DRY_RUN MARKET qty={quantity} near {price}; "
                        f"TP={filters.price(tp)} SL={filters.price(sl)}")
             self._check_entry_deadline(entry_deadline)
+            self._check_entry_metadata(generation, entry_deadline)
             self.alert(message)
             return tp, sl
         if self.stop.is_set():
@@ -165,14 +179,15 @@ class TradingService:
         try:
             self.exchange.leverage(
                 signal.symbol, self.config.default_leverage,
-                authorize=lambda: self._authorize_mutation(entry_deadline=entry_deadline),
+                authorize=lambda: self._authorize_mutation(entry_deadline=entry_deadline, generation=generation),
             )
             if self.stop.is_set():
                 return None
             self._check_entry_deadline(entry_deadline)
             try:
                 result = self.exchange.entry(
-                    intent, authorize=lambda: self._authorize_mutation(record_submission, entry_deadline=entry_deadline),
+                    intent, authorize=lambda: self._authorize_mutation(
+                        record_submission, entry_deadline=entry_deadline, generation=generation),
                 )
                 self._confirm_entry(context, result)
             except OrderRejected:
@@ -795,7 +810,10 @@ class TradingService:
                     can_submit=lambda: self._protection_repair_open(context),
                 )
             except ExchangeError:
-                if ProtectionPlacementOutcome.AMBIGUOUS not in outcomes.values():
+                # A metadata failure may follow a successful first leg. Keep
+                # the post-placement observation and report each leg separately.
+                if (ProtectionPlacementOutcome.AMBIGUOUS not in outcomes.values()
+                        and ProtectionPlacementOutcome.PRE_SUBMISSION_FAILURE not in outcomes.values()):
                     raise
             finally:
                 log.info("[%s] Protection placement (take-profit=%s, stop-loss=%s)", signal.symbol,

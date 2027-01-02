@@ -18,7 +18,7 @@ from binance_bot.trading import TradingService
 from .fakes import protection_response
 
 
-def adapter(dry_run=False, dual=False):
+def adapter(dry_run=False, dual=False, **kwargs):
     client = Mock()
     client.futures_get_position_mode.return_value = {"dualSidePosition": dual}
     client.futures_position_information.return_value = [dict(symbol="BTCUSDT", positionSide="BOTH", positionAmt="0")]
@@ -32,7 +32,7 @@ def adapter(dry_run=False, dual=False):
             {"filterType": "MIN_NOTIONAL", "notional": "5"},
         ],
     }]}
-    return BinanceExchange(client, replace(Config(), dry_run=dry_run)), client
+    return BinanceExchange(client, replace(Config(), dry_run=dry_run), **kwargs), client
 
 
 def test_explicit_zero_position_and_negative_short():
