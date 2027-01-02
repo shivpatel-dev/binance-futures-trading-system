@@ -35,6 +35,13 @@ class FakeExchange:
     def entry_eligible(self, signal):
         return signal.symbol in {"BTCUSDT", "ETHUSDT"}
 
+    def entry_rules(self, signal):
+        if self.entry_eligible(signal):
+            return self.filters(signal.symbol), self
+
+    def metadata_current(self, generation):
+        return generation is self
+
     def mark_price(self, symbol):
         return self.marks.pop(0) if len(self.marks) > 1 else self.marks[0]
 

@@ -1,6 +1,8 @@
 """Binance transport and exchange precision. No clients are created on import."""
 import asyncio
-from dataclasses import dataclass
+from concurrent.futures import Future
+from copy import deepcopy
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP, localcontext
 import logging
 import re
@@ -33,6 +35,7 @@ _PROTECTION_REJECTION_CODES = _STOP_FALLBACK_CODES | {-1102, -1121, -2019, -2021
 _ALGO_TRIGGER_STATUSES = ("TRIGGERING", "TRIGGERED", "FINISHED", "REJECTED")
 _ALGO_TERMINAL_STATUSES = ("CANCELED", "EXPIRED")
 _STREAM_CLOSE_TIMEOUT = 15
+_METADATA_LIFETIME_SECONDS = 60
 
 
 class ExchangeError(RuntimeError):
@@ -333,7 +336,29 @@ class Filters:
         return max(requested, minimum)
 
 
-def _allows_market_entry(row, side):
+@dataclass(frozen=True)
+class _Metadata:
+    records: dict
+    started: float
+    generation: object = field(default_factory=object)
+
+
+def _filter_index(row):
+    filters = row.get("filters")
+    if not isinstance(filters, list):
+        raise ExchangeError("Invalid symbol filters")
+    index = {}
+    for item in filters:
+        kind = item.get("filterType") if isinstance(item, dict) else None
+        if not isinstance(kind, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", kind):
+            raise ExchangeError("Invalid symbol filter type")
+        if kind in index:
+            raise ExchangeError("Duplicate symbol filter")
+        index[kind] = item
+    return index
+
+
+def _allows_market_entry(row, filters, side):
     status = row.get("status")
     if status not in _CONTRACT_STATUSES or row.get("contractStatus", status) != status:
         raise ExchangeError("Invalid contract status")
@@ -344,18 +369,8 @@ def _allows_market_entry(row, side):
 
     if "positionControlSide" in row:
         raise ExchangeError("Misplaced position restriction")
-    filters = row.get("filters")
-    if not isinstance(filters, list):
-        raise ExchangeError("Invalid entry filters")
-    seen = set()
     restriction = "NONE"
-    for item in filters:
-        kind = item.get("filterType") if isinstance(item, dict) else None
-        if not isinstance(kind, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", kind):
-            raise ExchangeError("Invalid entry filter type")
-        if kind in seen:
-            raise ExchangeError("Duplicate entry filter")
-        seen.add(kind)
+    for kind, item in filters.items():
         if kind == "POSITION_RISK_CONTROL":
             restriction = item.get("positionControlSide")
             if restriction not in ("NONE", "LONG", "SHORT", "BOTH"):
@@ -365,13 +380,35 @@ def _allows_market_entry(row, side):
     return status == "TRADING" and "MARKET" in types and restriction not in ("BOTH", side.value)
 
 
+def _parse_filters(filters):
+    lot = filters.get("LOT_SIZE", {})
+    minimum = filters.get("MIN_NOTIONAL", filters.get("NOTIONAL"))
+    operation = "Symbol filters"
+    notional = Decimal(0)
+    if minimum is not None:
+        if (("MIN_NOTIONAL" in filters and "NOTIONAL" in filters)
+                or ("notional" in minimum and "minNotional" in minimum)):
+            raise ExchangeError("Ambiguous minimum notional")
+        notional = _remote_decimal(minimum, "notional" if "notional" in minimum else "minNotional", operation)
+    result = Filters(_remote_decimal(filters.get("PRICE_FILTER", {}), "tickSize", operation),
+                     _remote_decimal(lot, "stepSize", operation),
+                     _remote_decimal(lot, "minQty", operation), notional)
+    if result.tick <= 0 or result.step <= 0 or result.min_qty < 0 or result.min_notional < 0:
+        raise ExchangeError("Invalid symbol filter bounds")
+    return result
+
+
 class BinanceExchange:
-    def __init__(self, client, config):
+    def __init__(self, client, config, *, clock=time.monotonic):
         self.client = client
         self.config = config
+        self._clock = clock
         self._metadata = None
+        self._invalid_symbols = set()
+        self._refresh = None
+        self._metadata_lock = threading.Lock()
         self._dual = None
-        self._cache_lock = threading.RLock()
+        self._mode_lock = threading.Lock()
         self._request_lock = threading.Lock()
 
     def _call(self, method, *, mutation=False, entry_submission=False, protection_submission=False,
@@ -414,9 +451,15 @@ class BinanceExchange:
             raise ExchangeError(f"{method} failed ({type(error).__name__})") from None
 
     def _read_metadata(self):
-        if self._metadata is not None:
-            return self._metadata
-        data = self._call("futures_exchange_info")
+        started = None
+
+        def start_attempt():
+            # Called after SDK lock acquisition on every transport attempt.
+            nonlocal started
+            started = self._clock()
+            return True
+
+        data = self._call("futures_exchange_info", before_request=start_attempt)
         if not isinstance(data, dict) or not isinstance(data.get("symbols"), list):
             raise ExchangeError("Invalid exchange metadata")
         records = {}
@@ -426,46 +469,92 @@ class BinanceExchange:
                 raise ExchangeError("Invalid exchange metadata symbol row")
             if symbol in records:
                 raise ExchangeError("Duplicate exchange metadata symbol")
-            records[symbol] = row
-        return records
+            records[symbol] = deepcopy(row)
+        return _Metadata(records, started)
+
+    def _fresh(self, snapshot):
+        return self._clock() - snapshot.started < _METADATA_LIFETIME_SECONDS
+
+    def metadata_current(self, generation):
+        """Local authorization check only. Safe while holding the SDK lock."""
+        with self._metadata_lock:
+            current = self._metadata
+            return current is not None and current.generation is generation and self._fresh(current)
+
+    def _snapshot(self, symbol=None):
+        # Never wait for the SDK, retries or another reader under this lock.
+        with self._metadata_lock:
+            current = self._metadata
+            if current is not None and symbol not in self._invalid_symbols and self._fresh(current):
+                return current
+            refresh = self._refresh
+            leader = refresh is None
+            if leader:
+                self._refresh = refresh = Future()
+
+        if leader:
+            try:
+                snapshot = self._read_metadata()
+                with self._metadata_lock:
+                    if not self._fresh(snapshot):
+                        raise ExchangeError("Exchange metadata expired during retrieval")
+                    self._metadata = snapshot
+                    self._invalid_symbols.clear()
+                    self._refresh = None
+                    refresh.set_result(snapshot)
+            except BaseException as error:
+                with self._metadata_lock:
+                    self._refresh = None
+                    refresh.set_exception(error)
+                raise
+        snapshot = refresh.result()
+        if not self.metadata_current(snapshot.generation):
+            raise ExchangeError("Exchange metadata no longer current")
+        return snapshot
 
     def metadata(self):
-        with self._cache_lock:
-            self._metadata = self._read_metadata()
-            return self._metadata
+        return deepcopy(self._snapshot().records)
 
     def symbols(self):
         """Metadata presence for startup probes, independent of entry permission."""
-        return set(self.metadata())
+        return set(self._snapshot().records)
 
     def entry_eligible(self, signal: TradeSignal) -> bool:
+        return self.entry_rules(signal) is not None
+
+    def entry_rules(self, signal: TradeSignal) -> tuple[Filters, object] | None:
+        """Return eligible sizing filters and their authorization generation."""
         if not isinstance(signal.side, Side):
-            return False
-        with self._cache_lock:
-            records = self._read_metadata()
-            row = records.get(signal.symbol)
-            eligible = row is not None and _allows_market_entry(row, signal.side)
-            # A failed first lookup must not publish an invalid snapshot on redelivery.
-            self._metadata = records
-            return eligible
+            return None
+        return self._symbol_rules(signal.symbol, signal.side)
+
+    def _symbol_rules(self, symbol, entry_side=None):
+        snapshot = self._snapshot(symbol)
+        row = snapshot.records.get(symbol)
+        result = None
+        if row is not None:
+            try:
+                index = _filter_index(row)
+                eligible = entry_side is None or _allows_market_entry(row, index, entry_side)
+                filters = _parse_filters(index)
+            except ExchangeError:
+                # The next lookup for this record can recover immediately.
+                # A late validator cannot invalidate a newer publication.
+                with self._metadata_lock:
+                    if self._metadata is snapshot:
+                        self._invalid_symbols.add(symbol)
+                raise
+            if eligible:
+                result = filters, snapshot.generation
+        if not self.metadata_current(snapshot.generation):
+            raise ExchangeError("Exchange metadata expired or replaced during validation")
+        return result
 
     def filters(self, symbol):
-        rows = self.metadata().get(symbol, {}).get("filters")
-        if not isinstance(rows, list) or any(not isinstance(row, dict)
-                                             or not isinstance(row.get("filterType"), str) for row in rows):
-            raise ExchangeError("Missing or invalid symbol filters")
-        filters = {row["filterType"]: row for row in rows}
-        lot = filters.get("LOT_SIZE", {})
-        minimum = filters.get("MIN_NOTIONAL", filters.get("NOTIONAL", {}))
-        notional_field = "notional" if "notional" in minimum else "minNotional"
-        operation = "Symbol filters"
-        result = Filters(_remote_decimal(filters.get("PRICE_FILTER", {}), "tickSize", operation),
-                         _remote_decimal(lot, "stepSize", operation),
-                         _remote_decimal(lot, "minQty", operation),
-                         _remote_decimal(minimum, notional_field, operation, default="0"))
-        if result.tick <= 0 or result.step <= 0 or result.min_qty < 0 or result.min_notional < 0:
-            raise ExchangeError("Invalid symbol filter bounds")
-        return result
+        rules = self._symbol_rules(symbol)
+        if rules is None:
+            raise ExchangeError("Missing symbol filters")
+        return rules[0]
 
     def mark_price(self, symbol):
         data = self._call("futures_mark_price", symbol=symbol)
@@ -476,7 +565,7 @@ class BinanceExchange:
         return price
 
     def dual_side(self, *, refresh=False):
-        with self._cache_lock:
+        with self._mode_lock:
             if refresh or self._dual is None:
                 data = self._call("futures_get_position_mode")
                 if not isinstance(data, dict) or not isinstance(data.get("dualSidePosition"), bool):
@@ -613,7 +702,7 @@ class BinanceExchange:
         data = self._call(method, mutation=True, before_request=authorize, clientAlgoId=identity.client_id)
         return _algo_cancellation_response(data, intent, identity, method)
 
-    def _submit_protection(self, intent, register, acknowledge, record_outcome, can_submit):
+    def _submit_protection(self, intent, generation, register, acknowledge, record_outcome, can_submit):
         method = "futures_create_order"
         args = dict(symbol=intent.entry.signal.symbol, side=intent.side, type=intent.order_type)
         if intent.entry.position_side != "BOTH":
@@ -637,6 +726,12 @@ class BinanceExchange:
             # A write can wait behind another symbol's SDK request. Check
             # eligibility after that wait, immediately before registering it.
             nonlocal submission
+            if not can_submit():
+                return False
+            if not self.metadata_current(generation):
+                record_outcome(intent.family, ProtectionPlacementOutcome.PRE_SUBMISSION_FAILURE)
+                return False
+            # The repair window can close while waiting for the metadata lock.
             if not can_submit():
                 return False
             submission = register(intent)
@@ -673,9 +768,20 @@ class BinanceExchange:
                 place_tp=True, place_sl=True):
         if self.config.dry_run:
             raise ExchangeError("Exchange mutation blocked by DRY_RUN")
-        filters = self.filters(intent.signal.symbol)
 
-        def submit(family, price, submitted_quantity, working_type=None):
+        def submit(family, target, amount, working_type=None):
+            # Each leg (including a quantity fallback) may follow slow SDK
+            # operations. Normalize the original values again using fresh rules.
+            try:
+                rules = self._symbol_rules(intent.signal.symbol)
+                if rules is None:
+                    raise ExchangeError("Missing protection filters")
+            except ExchangeError:
+                record_outcome(family, ProtectionPlacementOutcome.PRE_SUBMISSION_FAILURE)
+                raise
+            filters, generation = rules
+            price = filters.price(target)
+            submitted_quantity = filters.quantity(amount) if amount is not None else None
             values = [Decimal(price)]
             if submitted_quantity is not None:
                 values.append(Decimal(submitted_quantity))
@@ -684,17 +790,16 @@ class BinanceExchange:
                 return None
             protection = ProtectionIntent(intent, family, f"bfts{uuid4().hex}", price,
                                           submitted_quantity, working_type)
-            return self._submit_protection(protection, register, acknowledge, record_outcome, can_submit)
+            return self._submit_protection(protection, generation, register, acknowledge, record_outcome, can_submit)
 
         if place_tp:
-            submit("ordinary", filters.price(tp), filters.quantity(quantity))
+            submit("ordinary", tp, quantity)
         if not place_sl or (place_tp and recheck_stop() <= 0):
             return
-        trigger = filters.price(sl)
-        if submit("algo", trigger, None, self.config.working_type) in _STOP_FALLBACK_CODES:
+        if submit("algo", sl, None, self.config.working_type) in _STOP_FALLBACK_CODES:
             quantity = recheck_stop()
             if quantity > 0:
-                submit("algo", trigger, filters.quantity(quantity), self.config.working_type)
+                submit("algo", sl, quantity, self.config.working_type)
 
     async def stream_updates(self, callback):
         if self.config.dry_run or not self.config.websocket_enabled:

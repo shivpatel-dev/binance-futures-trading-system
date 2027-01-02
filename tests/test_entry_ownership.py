@@ -17,13 +17,13 @@ from .test_exchange import adapter
 
 
 def entry_setup(*, dual=False):
-    exchange, client = adapter(dual=dual)
+    now, alerts = [0], []
+    exchange, client = adapter(dual=dual, clock=lambda: now[0])
     metadata = client.futures_exchange_info.return_value["symbols"]
     metadata.append(dict(metadata[0], symbol="ETHUSDT"))
     client.futures_mark_price.side_effect = lambda symbol: dict(symbol=symbol, markPrice="100")
     client.futures_change_leverage.side_effect = lambda **args: args
     client.futures_position_information.side_effect = lambda symbol, version: position_rows(symbol, dual=dual)
-    now, alerts = [0], []
 
     def wait(seconds):
         now[0] += seconds
